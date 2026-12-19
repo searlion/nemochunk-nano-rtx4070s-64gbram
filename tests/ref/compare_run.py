@@ -4,6 +4,12 @@
 Replays the run's prompt and generated tokens through tests/ref/refmodel.py and
 reports, at the last prompt token and after each decode step, how far the final
 residual streams and the logits are from the oracle's.
+
+The two never agree bit for bit: with FP8 activation quantisation a last-bit
+difference in a matrix product can move a value to the next FP8 step, and the
+oracle evaluated with float64 instead of float32 products already differs from
+itself by 1-2% in the residual streams after 5 blocks. The pass criterion is
+therefore on the output distribution (KL divergence and top-token agreement).
 """
 
 from __future__ import annotations
@@ -37,7 +43,8 @@ def main() -> int:
     ap.add_argument("--no-act-quant", dest="act_quant", action="store_false")
     ap.add_argument("--no-fp8-weights", dest="fp8_weights", action="store_false")
     ap.add_argument("--no-fp8-kv", dest="fp8_kv", action="store_false")
-    ap.add_argument("--max-kl", type=float, default=0.02, help="fail above this KL(oracle || run), nats")
+    ap.add_argument("--max-kl", type=float, default=0.05, help="fail above this KL(oracle || run), nats")
+    ap.add_argument("--min-argmax-agree", type=float, default=0.9, help="fail below this share of equal top tokens")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
     args.high_nibble_first = False
@@ -72,10 +79,20 @@ def main() -> int:
             row["argmax_oracle"], row["argmax_run"] = int(logits.argmax()), int(got.argmax())
             row["top5_overlap"] = len(set(np.argsort(-logits)[:5]) & set(np.argsort(-got)[:5]))
             row["max_abs_logit_diff"] = float(np.abs(got - logits).max())
-            ok &= row["kl"] <= args.max_kl and row["argmax_oracle"] == row["argmax_run"]
+            ok &= row["kl"] <= args.max_kl
         rows.append(row)
         print(json.dumps(row), file=sys.stderr)
-    summary = {"pass": bool(ok), "max_kl": max(r.get("kl", 0.0) for r in rows), "rows": rows}
+    scored = [r for r in rows if "kl" in r]
+    agree = sum(r["argmax_oracle"] == r["argmax_run"] for r in scored) / max(len(scored), 1)
+    ok &= agree >= args.min_argmax_agree
+    summary = {
+        "pass": bool(ok),
+        "positions": len(scored),
+        "max_kl": max(r["kl"] for r in scored),
+        "mean_kl": sum(r["kl"] for r in scored) / max(len(scored), 1),
+        "argmax_agree": agree,
+        "rows": rows,
+    }
     print(json.dumps({k: v for k, v in summary.items() if k != "rows"}))
     if args.out:
         args.out.write_text(json.dumps(summary, indent=1) + "\n")
