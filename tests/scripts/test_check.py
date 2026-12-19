@@ -205,6 +205,9 @@ class TestCheckScript(unittest.TestCase):
     def test_repo_root_flag_validates_target_worktree_not_script_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cand = Path(tmp) / "cand_repo"
+            kernel_sources = sorted(
+                str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / "kernels").rglob("*") if p.suffix in (".c", ".cu", ".h")
+            )
             for rel in (
                 ".clang-format",
                 ".clang-tidy",
@@ -212,8 +215,7 @@ class TestCheckScript(unittest.TestCase):
                 "precision.toml",
                 "kernels.toml",
                 "kern-edge.toml.example",
-                "kernels/cpu/example_cpu.c",
-                "kernels/cuda/example_gpu.cu",
+                *kernel_sources,
                 "workloads/serve.toml",
                 "workloads/guard.toml",
                 "scripts/gen.py",

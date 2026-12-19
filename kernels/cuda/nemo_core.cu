@@ -246,9 +246,9 @@ __global__ void nemo_gdp_conv(const uint16_t* mixed, uint16_t* state, const uint
 //   conv:   [q (heads*kd) | k (heads*nh*kd) | v (heads*nh*vd)] after conv+SiLU
 //   db:     [decay (heads) | beta logits (heads*nh)]
 //   h:      F32 [heads][vd][kd]
-__global__ void nemo_gdp_recur(const uint16_t* conv, const uint16_t* db, const uint16_t* a_log,
-                               const uint16_t* dt_bias, float* h, const uint16_t* gate, const uint16_t* onorm_w,
-                               uint16_t* out, uint32_t heads, uint32_t kd, uint32_t vd, uint32_t nh, float eps) {
+__global__ void nemo_gdp_recur(const uint16_t* conv, const uint16_t* db, const uint16_t* a_log, const uint16_t* dt_bias,
+                               float* h, const uint16_t* gate, const uint16_t* onorm_w, uint16_t* out, uint32_t heads,
+                               uint32_t kd, uint32_t vd, uint32_t nh, float eps) {
     __shared__ float khat[256];
     __shared__ float smem[64];
     const uint32_t hd = blockIdx.x;

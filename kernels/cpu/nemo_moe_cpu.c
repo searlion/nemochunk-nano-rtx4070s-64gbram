@@ -28,10 +28,10 @@
 
 typedef struct NemoMoeArgs {
     const uint8_t* layer_bufs[NEMO_MAX_LAYER_BUFS]; // record tables, one per buffer slot
-    const float* io_x;                               // [latent]
-    const int32_t* io_ids;                           // [top_k]
-    const float* io_w;                               // [top_k]
-    float* io_y;                                     // [latent]
+    const float* io_x;                              // [latent]
+    const int32_t* io_ids;                          // [top_k]
+    const float* io_w;                              // [top_k]
+    float* io_y;                                    // [latent]
     uint64_t watch_value;
     uint32_t latent;
     uint32_t hidden;
@@ -53,14 +53,26 @@ typedef struct NemoTaskCtx {
 
 // Shared between the two phases of one call. The runtime serialises calls of a
 // worker, so one static instance is enough and nothing is heap-allocated.
+static _Alignas(64) float g_y[NEMO_MAX_TOPK][NEMO_MAX_LATENT];
+
+// With AVX512-BF16 the matrix products run on `vdpbf16ps`, which takes both
+// operands as BF16. The vector side is exact in BF16 (it is a BF16 tensor, or
+// FP8 values after activation quantisation), and so is an FP4 weight times its
+// power-of-two block scale. Other AVX-512 tiers convert the weights to float.
+#if defined(__AVX512BF16__)
+#define NEMO_BF16_DOT 1
+static _Alignas(64) uint16_t g_xb[NEMO_MAX_LATENT];
+static _Alignas(64) uint16_t g_hb[NEMO_MAX_TOPK][NEMO_MAX_HIDDEN];
+#else
+#define NEMO_BF16_DOT 0
 static _Alignas(64) float g_xe[NEMO_MAX_LATENT / 2u];
 static _Alignas(64) float g_xo[NEMO_MAX_LATENT / 2u];
 static _Alignas(64) float g_he[NEMO_MAX_TOPK][NEMO_MAX_HIDDEN / 2u];
 static _Alignas(64) float g_ho[NEMO_MAX_TOPK][NEMO_MAX_HIDDEN / 2u];
-static _Alignas(64) float g_y[NEMO_MAX_TOPK][NEMO_MAX_LATENT];
 
 // FP4 E2M1 code -> 2 * value as int8 (bit 3 is the sign).
 static const int8_t k_fp4_x2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+#endif
 
 static inline __m512 nemo_round_bf16(__m512 v) {
     __m512i bits = _mm512_castps_si512(v);
@@ -90,7 +102,7 @@ static inline void nemo_act_quant32(float* v) {
         uint32_t u;
     } bits;
     bits.f = amax * (1.0f / 448.0f);
-    uint32_t exponent = (bits.u >> 23) & 0xFFu;
+    uint32_t exponent = (bits.u >> 23u) & 0xFFu;
     uint32_t mantissa = bits.u & 0x7FFFFFu;
     uint32_t round_up = (mantissa != 0u && (exponent != 0u || mantissa > 0x400000u)) ? 1u : 0u;
     uint32_t e8m0 = exponent + round_up;
@@ -146,6 +158,16 @@ static inline __m512 nemo_act(__m512 v) {
     return nemo_round_bf16(_mm512_mul_ps(t, t));
 }
 
+// Expert records are read once per token and never sit in the CPU caches. The
+// hardware stream prefetcher stops at every 4 KiB page boundary, so ask for the
+// data this many bytes ahead, one cache line at a time (0 disables it). Worth
+// about 3% at five threads and 20% on one; the kernel is otherwise limited by
+// DRAM bandwidth.
+#ifndef NEMO_PREFETCH_BYTES
+#define NEMO_PREFETCH_BYTES 1024
+#endif
+
+#if !NEMO_BF16_DOT
 // out[r] = sum_b scale[r][b] * sum_{i<32} W[r][32 b + i] * x[32 b + i] for rows [row0, row1).
 // `xe` / `xo` hold the even / odd elements of x, already multiplied by 0.5.
 static void nemo_fp4_rows(const uint8_t* w, const uint8_t* scale, uint32_t in_dim, uint32_t row0, uint32_t row1,
@@ -160,12 +182,17 @@ static void nemo_fp4_rows(const uint8_t* w, const uint8_t* scale, uint32_t in_di
         __m512 acc0 = _mm512_setzero_ps();
         __m512 acc1 = _mm512_setzero_ps();
         for (uint32_t b = 0; b < blocks; ++b) {
+#if NEMO_PREFETCH_BYTES > 0
+            if ((b & 3u) == 0u) {
+                _mm_prefetch((const char*)(wr + (size_t)b * 16u + NEMO_PREFETCH_BYTES), _MM_HINT_T0);
+            }
+#endif
             __m128i bytes = _mm_loadu_si128((const __m128i*)(const void*)(wr + (size_t)b * 16u));
             __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(bytes, low_mask));
             __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(bytes, 4), low_mask));
             __m512 flo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
             __m512 fhi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
-            __m512 s = _mm512_castsi512_ps(_mm512_set1_epi32((int32_t)((uint32_t)sr[b] << 23)));
+            __m512 s = _mm512_castsi512_ps(_mm512_set1_epi32((int32_t)((uint32_t)sr[b] << 23u)));
             acc0 = _mm512_fmadd_ps(_mm512_mul_ps(flo, _mm512_loadu_ps(xe + (size_t)b * 16u)), s, acc0);
             acc1 = _mm512_fmadd_ps(_mm512_mul_ps(fhi, _mm512_loadu_ps(xo + (size_t)b * 16u)), s, acc1);
         }
@@ -179,6 +206,59 @@ static void nemo_split_half(const float* v, uint32_t n, float* even, float* odd)
         odd[i / 2u] = v[i + 1u] * 0.5f;
     }
 }
+#else
+// FP4 E2M1 code -> value as a BF16 word (bit 3 is the sign; both zeros map to +0).
+static const uint16_t k_fp4_bf16[32] = {0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0,
+                                        0x0000, 0xBF00, 0xBF80, 0xBFC0, 0xC000, 0xC040, 0xC080, 0xC0C0};
+
+// out[r] = sum_b scale[r][b] * sum_{i<32} W[r][32 b + i] * x[32 b + i] for rows
+// [row0, row1), with x given as BF16 words in natural order.
+// Per 32 weights: split the 16 bytes into 32 nibble indices, look the weights
+// up as BF16 words whose exponent already carries the block scale, and feed
+// one `vdpbf16ps`. Four accumulators hide the latency of the dot product.
+static void nemo_fp4_rows_bf16(const uint8_t* w, const uint8_t* scale, uint32_t in_dim, uint32_t row0, uint32_t row1,
+                               const uint16_t* xb, float* out) {
+    const uint32_t blocks = in_dim / 32u;
+    const size_t row_bytes = (size_t)in_dim / 2u;
+    const __m512i lut = _mm512_loadu_si512((const void*)k_fp4_bf16);
+    const __m512i nib = _mm512_set1_epi32(0x000F000F);
+    const __mmask32 nonzero = 0x0000FEFEu;
+    for (uint32_t r = row0; r < row1; ++r) {
+        const uint8_t* wr = w + (size_t)r * row_bytes;
+        const uint8_t* sr = scale + (size_t)r * blocks;
+        __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+        for (uint32_t b = 0; b < blocks; ++b) {
+#if NEMO_PREFETCH_BYTES > 0
+            if ((b & 3u) == 0u) {
+                _mm_prefetch((const char*)(wr + (size_t)b * 16u + NEMO_PREFETCH_BYTES), _MM_HINT_T0);
+            }
+#endif
+            // Scale 2^(code - 127) as an exponent offset; the clamp keeps the BF16
+            // exponent field in range for any code a real weight can carry.
+            int32_t e = (int32_t)sr[b] - 127;
+            e = e < -125 ? -125 : (e > 125 ? 125 : e);
+            const __m512i scaled = _mm512_mask_add_epi16(lut, nonzero, lut, _mm512_set1_epi16((int16_t)(e * 128)));
+            // dword j = byte j -> word 2j = low nibble, word 2j+1 = high nibble.
+            const __m512i d =
+                _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(const void*)(wr + (size_t)b * 16u)));
+            const __m512i idx = _mm512_ternarylogic_epi32(d, _mm512_slli_epi32(d, 12), nib, 0xA8);
+            const __m512i wv = _mm512_permutexvar_epi16(idx, scaled);
+            const __m512i xv = _mm512_loadu_si512((const void*)(xb + (size_t)b * 32u));
+            acc[b & 3u] = _mm512_dpbf16_ps(acc[b & 3u], (__m512bh)wv, (__m512bh)xv);
+        }
+        out[r - row0] =
+            _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(acc[0], acc[1]), _mm512_add_ps(acc[2], acc[3])));
+    }
+}
+
+// BF16 words of `v` (rounded to nearest even; exact for the values used here).
+static void nemo_to_bf16(const float* v, uint32_t n, uint16_t* out) {
+    for (uint32_t i = 0; i < n; i += 16u) {
+        __m512i bits = _mm512_castps_si512(nemo_round_bf16(_mm512_loadu_ps(v + i)));
+        _mm256_storeu_si256((__m256i*)(void*)(out + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(bits, 16)));
+    }
+}
+#endif
 
 // Phase A: hidden = aq(act(W1 x)) for one row range of one expert.
 static void nemo_task_w1(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx) {
@@ -190,7 +270,11 @@ static void nemo_task_w1(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx)
     const uint8_t* w1 = t->rec[slot];
     const uint8_t* s1 = w1 + (size_t)t->hidden * (t->latent / 2u);
     _Alignas(64) float h[NEMO_ROWS_A];
+#if NEMO_BF16_DOT
+    nemo_fp4_rows_bf16(w1, s1, t->latent, row0, row0 + NEMO_ROWS_A, g_xb, h);
+#else
     nemo_fp4_rows(w1, s1, t->latent, row0, row0 + NEMO_ROWS_A, g_xe, g_xo, h);
+#endif
     for (uint32_t i = 0; i < NEMO_ROWS_A; i += 16u) {
         _mm512_store_ps(h + i, nemo_act(_mm512_load_ps(h + i)));
     }
@@ -199,7 +283,11 @@ static void nemo_task_w1(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx)
             nemo_act_quant32(h + i);
         }
     }
+#if NEMO_BF16_DOT
+    nemo_to_bf16(h, NEMO_ROWS_A, g_hb[slot] + row0);
+#else
     nemo_split_half(h, NEMO_ROWS_A, g_he[slot] + row0 / 2u, g_ho[slot] + row0 / 2u);
+#endif
 }
 
 // Phase B: y = W2 hidden for one row range of one expert.
@@ -212,7 +300,11 @@ static void nemo_task_w2(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx)
     const size_t w1_bytes = (size_t)t->hidden * (t->latent / 2u) + (size_t)t->hidden * (t->latent / 32u);
     const uint8_t* w2 = t->rec[slot] + w1_bytes;
     const uint8_t* s2 = w2 + (size_t)t->latent * (t->hidden / 2u);
+#if NEMO_BF16_DOT
+    nemo_fp4_rows_bf16(w2, s2, t->hidden, row0, row0 + NEMO_ROWS_B, g_hb[slot], g_y[slot] + row0);
+#else
     nemo_fp4_rows(w2, s2, t->hidden, row0, row0 + NEMO_ROWS_B, g_he[slot], g_ho[slot], g_y[slot] + row0);
+#endif
 }
 
 // Rank of `e` among the decimal strings "0" .. "n-1" in lexicographic order.
@@ -278,7 +370,7 @@ int32_t nemo_moe_routed(const uint8_t* args_pack, uint32_t args_size, const Kern
         return -4;
     }
     // Doorbell payload: (MoE slot + 1) in bits [63:48].
-    const uint32_t slot_plus_1 = (uint32_t)(ctx->watch_value >> 48);
+    const uint32_t slot_plus_1 = (uint32_t)(ctx->watch_value >> 48u);
     if (slot_plus_1 == 0u) {
         return -5;
     }
@@ -328,7 +420,11 @@ int32_t nemo_moe_routed(const uint8_t* args_pack, uint32_t args_size, const Kern
             nemo_act_quant32(xq + i);
         }
     }
+#if NEMO_BF16_DOT
+    nemo_to_bf16(xq, a->latent, g_xb);
+#else
     nemo_split_half(xq, a->latent, g_xe, g_xo);
+#endif
 
     ctx->parallel_steal(ctx->pool_handle, a->top_k * (a->hidden / NEMO_ROWS_A), nemo_task_w1, &t);
     ctx->parallel_steal(ctx->pool_handle, a->top_k * (a->latent / NEMO_ROWS_B), nemo_task_w2, &t);

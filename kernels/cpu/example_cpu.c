@@ -86,8 +86,8 @@ int32_t kern_cpu_example_op(const uint8_t* args_pack, uint32_t args_size, const 
         return -5;
     }
 
-    uint32_t layer_plus_1 = (uint32_t)(ctx->watch_value >> 48);
-    uint32_t rows = (uint32_t)((ctx->watch_value >> 32) & 0xFFFFu);
+    uint32_t layer_plus_1 = (uint32_t)(ctx->watch_value >> 48u);
+    uint32_t rows = (uint32_t)((ctx->watch_value >> 32u) & 0xFFFFu);
     uint32_t dim = (uint32_t)(ctx->watch_value & 0xFFFFFFFFu);
     if (layer_plus_1 == 0u || rows == 0u || dim == 0u) {
         return -6;

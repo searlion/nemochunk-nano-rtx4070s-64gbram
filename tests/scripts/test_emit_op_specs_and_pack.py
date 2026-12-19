@@ -45,15 +45,17 @@ class TestEmitOpSpecsAndPack(unittest.TestCase):
             doc = json.loads(out_path.read_text(encoding="utf-8"))
 
             self.assertEqual(doc["ops"]["wait_cpu_done"]["launches_per_call"], 0)
-            # default profile has max_tokens=64, num_layers=2 -> rows=128 splits into 2 chunks!
+            # This package steps one token at a time (max_tokens=1) through 40 blocks, so
+            # rows=128 splits into 128 chunks. emit_op_specs.py still models the template's
+            # starter op set; only its chunk arithmetic is checked here.
             pf_sc = doc["scenarios"]["prefill_chunked"]
-            self.assertEqual(pf_sc["chunks"], 2)
+            self.assertEqual(pf_sc["chunks"], 128)
             pf_ops = doc["by_scenario"]["prefill_chunked"]
             self.assertEqual(pf_ops["wait_cpu_done"]["launches_per_call"], 0)
-            self.assertEqual(pf_ops["embed_step"]["calls"], 2)
-            self.assertEqual(pf_ops["publish_layer"]["calls"], 4)  # 2 layers * 2 chunks
-            # Total GPU launches excludes wait_cpu_done: embed(2) + publish(4) + shared(4) + combine(4) + copy(2) = 16
-            self.assertEqual(pf_sc["launches"], 16)
+            self.assertEqual(pf_ops["embed_step"]["calls"], 128)
+            self.assertEqual(pf_ops["publish_layer"]["calls"], 40 * 128)
+            # GPU launches exclude wait_cpu_done: embed + copy once per chunk, publish/shared/combine per layer.
+            self.assertEqual(pf_sc["launches"], 2 * 128 + 3 * 40 * 128)
 
             sp_sc = doc["scenarios"]["spec_tokens_list"]
             self.assertEqual(sp_sc["vars"]["context"], 1024)

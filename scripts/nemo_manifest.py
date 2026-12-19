@@ -229,6 +229,9 @@ def build_manifest(
     rec_bytes = 2 * (ehid * latent // 2) + ehid * latent // 32 + latent * ehid // 32
 
     mb.set_moe(num_experts_per_layer=n_exp, top_k=top_k)
+    # Reasoning arrives inline between [THINK] and [/THINK]. Mistral's
+    # [TOOL_CALLS]name[ARGS]{json} format matches none of the runtime's tool parsers.
+    mb.set_chat(tool_parser="none", reasoning_parser="think_tags", reasoning_open="[THINK]", reasoning_close="[/THINK]")
     mb.add_constant("DIM", dim)
     mb.add_constant("VOCAB", vocab)
     mb.add_calib("CPU_WORKERS", {"dtype": "u32", "default": 5, "min": 1, "max": 128, "role": "cpu_workers"})
@@ -544,6 +547,10 @@ def build_manifest(
     if moe_blocks:
         decode["active_workers"] = ["moe_worker"]
     mb.add_program("decode", decode)
+    # `kern-edge serve` only feeds prompts through a variable-length program. Until
+    # there is a real multi-token prefill, expose the same single-token graph under
+    # that role: with `tokens.max == 1` the server walks the prompt one token at a time.
+    mb.add_program("prefill", {**decode, "step": {"max_seqs": 1, "tokens_per_seq": "var"}})
     doc = mb.build()
     # Workspaces that a profile's options leave unreferenced must not be declared.
     used = {a["buf"] for prog in doc["programs"].values() for c in prog["calls"] for a in c["args"] if "buf" in a}
