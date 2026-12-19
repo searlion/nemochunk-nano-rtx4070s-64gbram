@@ -40,6 +40,18 @@ about its one `FATAL` line (line 914 of 950). Both profiles answered correctly
 | `agent` | 71.5 s | about 384 tok/s |
 | `agent_2k` | 58.3 s | about 480 tok/s |
 
+Speed against context length, `kern-edge bench --target agent --workload
+workloads/serve.toml` (synthetic tokens, which need somewhat fewer distinct
+experts than real text, so reading is faster than above):
+
+| Scenario | Context | Result |
+| :--- | ---: | ---: |
+| Read 4,096 tokens (4 chunks) | ending at 4,096 | 9.19 s, 446 tok/s |
+| Read 4,096 tokens (4 chunks) | ending at 32,768 | 9.84 s, 416 tok/s |
+| Write one token | 4,096 | 29.3 ms, 34.1 tok/s |
+| Write one token | 16,384 | 29.5 ms, 33.9 tok/s |
+| Write one token | 32,768 | 30.0 ms, 33.3 tok/s |
+
 Memory: `agent` peaks at 11,301 MiB of VRAM, `agent_2k` at 11,779 MiB; both pin
 47,232 MiB of RAM (resident 49 GiB). Load: 29-30 s with the cache file in the
 page cache, 54 s right after packing it.
@@ -135,4 +147,5 @@ decode kernel had had the same flaw since it was written.
   9-12 ms, but there is under 1 GiB of VRAM left to put it in.
 - Tool calls on the Anthropic endpoint.
 - The published GSM8K protocol.
-- `compute-sanitizer`, `kern-edge bench` on the workloads, kernel artifact pins.
+- `compute-sanitizer` on the GPU kernels, and ABBA comparisons with
+  `kern-edge bench --compare`.
