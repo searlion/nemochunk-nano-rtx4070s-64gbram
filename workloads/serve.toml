@@ -1,0 +1,61 @@
+# Primary `kern-edge bench` workload profile (weighted throughput/latency optimization objective).
+# Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`, where `rows` is per-sequence).
+#
+# Starter shapes below stay small so the 2-layer zero-weight template skeleton runs out of the box.
+# When specializing for a real edge model, generate `workloads/{serve,guard}.toml` deterministically
+# via `python3 scripts/gen.py --write-workloads`, which enforces:
+#   - Strictly `10.0`-normalized weights (`1.0` = `10%` of the geometric-mean score):
+#     `80% BS=1 / 20% B>1` when `max_seqs >= 2` (`100% BS=1` when `max_seqs == 1`):
+#       * Prefill (`2.5`): `1.5` cold multi-chunk (`rows = min(4096, serve_max_context)`)
+#         + `1.0` deep cached-prefix tail prefill (`context > rows`, crossing `kv_initial_tokens`).
+#       * Everyday `BS=1` decode (`4.0`): mandatory raw `M=1` `decode` floor (`1.0`)
+#         + `3.0` everyday `decode` / `spec_decode` across short and medium contexts.
+#       * Long-context `BS=1` tail (`1.5`): long anchor (`1.0`) + `serve_max_context` capped at `0.5` (`5%`).
+#       * `B>1` concurrency (`2.0` when `max_seqs >= 2`): `B=2` (`1.0`) + `B=min(4, max_seqs)` (`1.0`).
+#   - Strictly monotonically non-decreasing total KV (`context * seqs`) across scenarios so automatic
+#     elastic `KV <-> ExpertCache` VMM resizing never triggers mid-pass shrink/regrow variance.
+#   - Dual-mode `spec_decode`:
+#       * Mode A (full-ladder ABBA): set `synthetic_verify = true` + run `kern-edge bench --synthetic-verify`
+#         paired with a raw `M=1` `decode` floor here and Layer-2 `tests/e2e/run_eval.py` real-acceptance gating.
+#       * Mode B (short-context real-acceptance ABBA): supply real `prompt = "..."` or `tokens = [...]`
+#         with `iters >= 40` where prompt length matches `context`.
+
+[[scenarios]]
+name = "prefill_short"
+phase = "prefill"
+rows = 16
+seqs = 1
+context = 16
+weight = 1.0
+warmup = 2
+iters = 10
+
+[[scenarios]]
+name = "prefill_chunk"
+phase = "prefill"
+rows = 64
+seqs = 1
+context = 64
+weight = 1.5
+warmup = 2
+iters = 10
+
+[[scenarios]]
+name = "decode_ctx1k"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 1024
+weight = 4.0
+warmup = 3
+iters = 20
+
+[[scenarios]]
+name = "decode_ctx4k"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 4096
+weight = 3.5
+warmup = 3
+iters = 20

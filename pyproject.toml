@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kern-edge-template"
+version = "0.1.0"
+description = "Template repository for kern-edge model packages"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "ml-dtypes>=0.5",
+    "safetensors>=0.4",
+    "pyarrow>=18.0",
+    "pytest>=8.0",
+    "jsonschema>=4.19",
+    "pyyaml>=6.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.setuptools]
+py-modules = []

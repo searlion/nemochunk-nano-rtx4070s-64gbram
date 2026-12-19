@@ -1,0 +1,37 @@
+# Local workflow & build artifacts
+.kern-edge/
+build/
+artifacts/
+out/
+workbench/
+results/*.jsonl
+
+# Machine-local configuration & caches
+kern-edge.toml
+machine.toml
+*.kew
+*.kew/
+
+# Compiled binaries & object files
+*.cubin
+*.so
+*.ptx
+*.o
+*.a
+
+# Profiler traces
+*.ncu-rep
+*.ncu-repz
+*.nsys-rep
+
+# Python environments & caches
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+uv.lock
+
+# Checkpoint metadata dumps (regenerate with scripts/fetch_meta.sh)
+checkpoint-meta/*.header.json
+checkpoint-meta/consolidated.safetensors.index.json
+checkpoint-meta/hdrlen.*
