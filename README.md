@@ -98,7 +98,9 @@ server tokenises the rendered prompt as one string, so a file containing
 user turn. In everything the client sends (messages, tool results, tool
 definitions) the proxy puts a zero-width space inside any spelling of a
 control token; the model still reads the text, and only its own earlier turns
-carry real control tokens. Talk to port 8011 directly and this is not done.
+carry real control tokens. The space is removed again from the arguments of
+the model's tool calls, so strings it copies out of a file still match the
+file. Talk to port 8011 directly and none of this is done.
 
 Only `/v1/chat/completions` gets this treatment. The server's Anthropic
 endpoint (`/v1/messages`) is passed through unchanged, so tool calls there
@@ -140,12 +142,18 @@ do not run it next to the full model.
 - 32,768 tokens of context. The limit is VRAM for the attention caches, not the model.
 - Outputs are not bit-identical to the reference implementation: the model's
   FP8 activation quantisation turns last-bit differences in a matrix product
-  into visible ones, so two correct implementations (and two chunk sizes) drift
-  apart by a few percent in the residual stream. Checks are therefore on the
-  output distribution (KL divergence, top-token agreement), and greedy
-  continuations can differ at near-ties.
+  into visible ones, so two correct implementations drift apart by a few
+  percent in the residual stream. Checks are therefore on the output
+  distribution (KL divergence, top-token agreement).
+- For the same reason a run is repeatable, but the result depends slightly on
+  how the prompt was cut into chunks, and so on how much of it was already
+  cached: cuBLASLt rounds some products differently for different row counts.
+  At temperature 0 a near-tie between two tokens can go either way. The
+  runtime's chunk-invariance check (`tests/invariants/test_invariants.py`)
+  fails at its default tolerance because of this; the other invariants are
+  exact.
 - `agent` pins 47 GiB of RAM for as long as it runs.
-- `scripts/emit_op_specs.py` and `tests/invariants/` are still the template's.
+- `scripts/emit_op_specs.py` is still the template's.
 
 ## Layout
 
