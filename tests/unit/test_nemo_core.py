@@ -392,7 +392,7 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
     # Small expert records, same layout as the checkpoint's; records 0..4 in one buffer, the rest in another.
     from test_nemo_moe_cpu import reference  # noqa: PLC0415
 
-    latent, hidden, n_rec, k, tok = 96, 4096, 12, 5, 7
+    latent, hidden, n_rec, k, tok = 96, 4096, 12, 5, 12
     n1, s1, n2 = hidden * latent // 2, hidden * latent // 32, latent * hidden // 2
     rec = n1 + s1 + n2 + latent * hidden // 32
     table = rng.integers(0, 256, size=(n_rec, rec), dtype=np.uint8)
@@ -401,7 +401,7 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
     slots = np.full((tok, stride), -1, np.int32)
     w = np.zeros((tok, stride), F32)
     for t in range(tok - 1):  # the last token is padding
-        slots[t, :k] = rng.choice([0, 2, 3, 4, 5, 7, 9, 11], size=k, replace=False)
+        slots[t, :k] = rng.choice([0, 2, 3, 4, 5, 7], size=k, replace=False)  # runs of more than 8 pairs
         w[t, :k] = rng.random(k)
     need = np.zeros(n_rec, np.uint32)
     need[slots[slots >= 0]] = 1
@@ -416,14 +416,24 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
     for quant in (False, True):
         xin = act_quant(x) if quant else x  # the latent arrives already quantised
         phid, pyp, py = d.zeros(tok * k * hidden * 2), d.zeros(tok * k * latent * 4), d.zeros(tok * latent * 4)
-        d.drv.launch(MOD, "nemo_exp_w1", (hidden // 256, tok * k, 1), (256, 1, 1), [ppool, pslots, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(k), u32(stride), u32(2 if quant else 0), u32(rec)])
-        d.drv.launch(MOD, "nemo_exp_w2", (-(-latent // 256), tok * k, 1), (256, 1, 1), [ppool, pslots, phid, pyp, u32(latent), u32(hidden), u32(k), u32(stride), u32(rec)])
+        batches = -(-tok * k // 8) + n_rec
+        porder, pbatch = d.zeros(tok * k * 4), d.zeros((batches + 1) * 16)
+        d.run("nemo_exp_group", 1, 1024, [pslots, porder, pbatch, u32(n_rec), u32(k), u32(stride), u32(tok)])
+        order = d.get(porder, tok * k, np.int32)
+        btable = d.get(pbatch, (batches + 1) * 4, np.int32).reshape(-1, 4)
+        seen: list[int] = []
+        for slot, first, count, _ in btable[1 : 1 + btable[0, 0]]:
+            assert 1 <= count <= 8 and all(slots[p // k, p % k] == slot for p in order[first : first + count]), "a batch mixes experts"
+            seen += order[first : first + count].tolist()
+        assert sorted(seen) == [t * k + j for t in range(tok - 1) for j in range(k)], "exp_group lost or repeated a pair"
+        d.drv.launch(MOD, "nemo_exp_w1", (hidden // 256, batches, 1), (256, 1, 1), [ppool, porder, pbatch, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(k), u32(2 if quant else 0), u32(rec)])
+        d.drv.launch(MOD, "nemo_exp_w2", (-(-latent // 256), batches, 1), (256, 1, 1), [ppool, porder, pbatch, phid, pyp, u32(latent), u32(hidden), u32(rec)])
         d.run("nemo_exp_sum", -(-tok * latent // 256), 256, [pyp, pslots, pw, py, u32(latent), u32(k), u32(stride), u32(tok)])
         got = d.get(py, tok * latent, F32).reshape(tok, latent)
         want = np.zeros((tok, latent))
         for t in range(tok - 1):
             want[t] = sum(float(w[t, j]) * reference(table[slots[t, j]], latent, hidden, x[t], quant) for j in range(k))
-        close_f32(f"exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-5)
+        close_f32(f"exp_group/exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-5)
         assert not got[tok - 1].any(), "the padding token produced output"
 
 

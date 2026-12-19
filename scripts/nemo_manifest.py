@@ -28,6 +28,7 @@ FFNS = {"-": "dense", "E": "moe"}
 MAX_EXPERT_BUFS = 32
 CPU_ARGS_BYTES = 8 * MAX_EXPERT_BUFS + 4 * 8 + 8 + 8 * 4
 PAIR_STRIDE = 16  # slots per token in the (token, expert) pair tables
+EXP_BATCH = 8  # pairs of one expert the GPU expert kernels evaluate per decoded weight row
 
 
 def read_headers(checkpoint: Path) -> dict[str, dict[str, Any]]:
@@ -237,8 +238,8 @@ def build_manifest(
         raise SystemExit("Kernel limits: GDP key dim <= 128 and a multiple of 8, attention heads a multiple of 4.")
     if head_dim != 256 or n_exp > 512 or top_k > 16 or topk > 2048 or ihd != 128 or iheads > 8:
         raise SystemExit("Kernel limits: head_dim 256, at most 512 experts, top_k <= 16, dsa topk <= 2048, index head 128.")
-    if ehid % 256 or ehid // 32 != 128 or latent % 32 or latent > 1024:
-        raise SystemExit("GPU expert kernels assume expert hidden 4096 and a latent of at most 1024, a multiple of 32.")
+    if ehid != 4096 or latent % 32 or latent > 768:
+        raise SystemExit("GPU expert kernels assume expert hidden 4096 and a latent of at most 768, a multiple of 32.")
     gpu_prefill = pin_experts and max_tokens > 1
     if max_tokens > 1 and not pin_experts:
         raise SystemExit("Chunked prefill needs the experts readable by the GPU: use topology `uva`.")
@@ -348,6 +349,8 @@ def build_manifest(
             work("pair_slot", "i32", ["tokens", PAIR_STRIDE])
             work("pair_w", "f32", ["tokens", PAIR_STRIDE])
             work("moe_latent_q", "bf16", ["tokens", latent])
+            work("exp_order", "i32", ["tokens", top_k])
+            work("exp_batch", "i32", [-(-max_tokens * top_k // EXP_BATCH) + n_exp + 1, 4])
             work("exp_hid", "bf16", ["tokens", top_k, ehid])
             work("exp_ypair", "f32", ["tokens", top_k, latent])
             work("routed_y", "f32", ["tokens", latent])
@@ -511,18 +514,21 @@ def build_manifest(
                     "impl": {"launches": [launch("nemo_exp_fetch", [-(-rec_bytes // (16 * 256)), n_exp, 1], 256)]},
                 },
             )
+            # One batch per EXP_BATCH pairs of an expert; a partly filled one per expert at most.
+            batches = {"add": [{"ceil_div": [{"mul": ["tokens", top_k]}, EXP_BATCH]}, n_exp]}
+            mb.add_op("exp_group", {"params": [f"in {iv}", f"out {iv}", f"out {iv}", "u32", "u32", "u32", "u32"], "impl": {"launches": [launch("nemo_exp_group", 1, 1024)]}})
             mb.add_op(
                 "exp_w1",
                 {
-                    "params": [f"in {u8v}", f"in {iv}", f"in {bf}", f"out {bf}", "u32", "u32", "u32", "u32", "u32", "u32"],
-                    "impl": {"launches": [launch("nemo_exp_w1", [ehid // 256, {"mul": ["tokens", top_k]}, 1], 256)]},
+                    "params": [f"in {u8v}", f"in {iv}", f"in {iv}", f"in {bf}", f"out {bf}", "u32", "u32", "u32", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_w1", [ehid // 256, batches, 1], 256)]},
                 },
             )
             mb.add_op(
                 "exp_w2",
                 {
-                    "params": [f"in {u8v}", f"in {iv}", f"in {bf}", f"out {fl}", "u32", "u32", "u32", "u32", "u32"],
-                    "impl": {"launches": [launch("nemo_exp_w2", [-(-latent // 256), {"mul": ["tokens", top_k]}, 1], 256)]},
+                    "params": [f"in {u8v}", f"in {iv}", f"in {iv}", f"in {bf}", f"out {fl}", "u32", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_w2", [-(-latent // 256), batches, 1], 256)]},
                 },
             )
             mb.add_op(
@@ -584,11 +590,13 @@ def build_manifest(
                         "moe_route",
                         [buf("router_logits"), buf(rbias), buf("exp.rank"), buf("pair_slot"), buf("pair_w"), buf("exp_need"), u32(n_exp), u32(top_k), f32(routed_scale), u32(PAIR_STRIDE), cu],
                     )
-                    em.call(f"{tag}.fetch", "exp_fetch", [buf(host_a), buf(host_b), buf("exp_pool"), buf("exp_need"), u32(first), u32(rec_bytes)])
+                    # The host-to-VRAM copy of this layer's records is bound by the PCIe link, not
+                    # by the GPU: it runs on a side lane while lane 0 does the mixer and the shared
+                    # expert, and the expert kernels wait for it.
+                    em.call(f"{tag}.fetch", "exp_fetch", [buf(host_a), buf(host_b), buf("exp_pool"), buf("exp_need"), u32(first), u32(rec_bytes)], lane=1, after=[len(em.calls) - 1])
+                    fetch_call = len(em.calls) - 1
                     xq = quantise(f"{tag}.latent_quant", "moe_latent", "moe_latent_q", latent)
-                    em.call(f"{tag}.exp_w1", "exp_w1", [buf("exp_pool"), buf("pair_slot"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(PAIR_STRIDE), u32(q_mode), u32(rec_bytes)])
-                    em.call(f"{tag}.exp_w2", "exp_w2", [buf("exp_pool"), buf("pair_slot"), buf("exp_hid"), buf("exp_ypair"), u32(latent), u32(ehid), u32(top_k), u32(PAIR_STRIDE), u32(rec_bytes)])
-                    em.call(f"{tag}.exp_sum", "exp_sum", [buf("exp_ypair"), buf("pair_slot"), buf("pair_w"), buf("routed_y"), u32(latent), u32(top_k), u32(PAIR_STRIDE), {"var": "tokens"}])
+                    em.call(f"{tag}.group", "exp_group", [buf("pair_slot"), buf("exp_order"), buf("exp_batch"), u32(n_exp), u32(top_k), u32(PAIR_STRIDE), {"var": "tokens"}])
                 else:
                     em.call(
                         f"{tag}.publish",
@@ -679,6 +687,14 @@ def build_manifest(
                 hq = quantise(f"{tag}.shared_act", "ffn_h", "ffn_hq", shared_hidden, act=True)
                 gemm(f"{tag}.shared_w2", buf(hq), w2, "ffn_out", dim, shared_hidden)
                 if gpu_experts:
+                    em.call(
+                        f"{tag}.exp_w1",
+                        "exp_w1",
+                        [buf("exp_pool"), buf("exp_order"), buf("exp_batch"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(q_mode), u32(rec_bytes)],
+                        after=[fetch_call],
+                    )
+                    em.call(f"{tag}.exp_w2", "exp_w2", [buf("exp_pool"), buf("exp_order"), buf("exp_batch"), buf("exp_hid"), buf("exp_ypair"), u32(latent), u32(ehid), u32(rec_bytes)])
+                    em.call(f"{tag}.exp_sum", "exp_sum", [buf("exp_ypair"), buf("pair_slot"), buf("pair_w"), buf("routed_y"), u32(latent), u32(top_k), u32(PAIR_STRIDE), {"var": "tokens"}])
                     em.call(f"{tag}.routed_norm", "rms_f32_v", [buf("routed_y"), buf(rnorm), buf("routed_n"), u32(latent), f32(eps)])
                 else:
                     em.call(f"{tag}.wait_cpu", "moe_wait", [buf("mb.done")])

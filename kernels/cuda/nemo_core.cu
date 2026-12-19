@@ -600,14 +600,30 @@ __global__ void nemo_idx_score(const uint16_t* q, const uint16_t* kw, const uint
     if (row >= n) {
         return;
     }
+    // Eight key values at a time against every head; each head's sum runs in
+    // dimension order, as the reference's does.
     const uint16_t* kr = icache + static_cast<size_t>(row) * hd;
+    float dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t d = 0; d < hd; d += 8u) {
+        const uint64_t lo = *reinterpret_cast<const uint64_t*>(kr + d);
+        const uint64_t hi = *reinterpret_cast<const uint64_t*>(kr + d + 4u);
+        float kv[8];
+        for (uint32_t j = 0; j < 4u; ++j) {
+            kv[j] = bf2f(static_cast<uint16_t>(lo >> (16u * j)));
+            kv[4u + j] = bf2f(static_cast<uint16_t>(hi >> (16u * j)));
+        }
+        for (uint32_t h = 0; h < heads; ++h) {
+            const float* qh = qs + h * hd + d;
+            float acc = dot[h];
+            for (uint32_t j = 0; j < 8u; ++j) {
+                acc = fmaf(qh[j], kv[j], acc);
+            }
+            dot[h] = acc;
+        }
+    }
     float total = 0.0f;
     for (uint32_t h = 0; h < heads; ++h) {
-        float dot = 0.0f;
-        for (uint32_t d = 0; d < hd; ++d) {
-            dot = fmaf(qs[h * hd + d], bf2f(kr[d]), dot);
-        }
-        total = fmaf(wh[h], fmaxf(dot, 0.0f), total);
+        total = fmaf(wh[h], fmaxf(dot[h], 0.0f), total);
     }
     score[static_cast<size_t>(tok) * max_ctx + row] = total;
 }
@@ -879,91 +895,207 @@ __global__ void nemo_exp_fetch(const uint8_t* host_a, const uint8_t* host_b, uin
     d64[1] = b;
 }
 
-// First half of a routed expert for every (token, chosen expert) pair with a
-// pool slot: hid = aq(act(W1 x)) from the packed MXFP4 record, where act is
+// Pairs of one expert evaluated together, so that each packed weight row is
+// decoded once for all of them.
+constexpr uint32_t kExpBatch = 8u;
+
+// Sort the chunk's (token, chosen expert) pairs by expert record. `order` lists
+// the pair indices (token * top_k + j) expert by expert; `batch` row 0 holds the
+// number of batches and rows 1.. hold [slot, first index into `order`, pairs]
+// for batches of at most kExpBatch pairs of one expert. The order of the pairs
+// inside an expert's run depends on scheduling; each pair's result does not.
+// One block of 1024 threads; `batch` has room for
+// ceil(tokens * top_k / kExpBatch) + num_experts + 1 rows of four.
+__global__ void nemo_exp_group(const int32_t* pair_slot, int32_t* order, int32_t* batch, uint32_t num_experts,
+                               uint32_t top_k, uint32_t pair_stride, uint32_t tokens) {
+    __shared__ uint32_t cnt[512];
+    __shared__ uint32_t cur[512];
+    __shared__ uint32_t first[512];
+    __shared__ uint32_t bfirst[512];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t pairs = tokens * top_k;
+    if (tid < num_experts) {
+        cnt[tid] = 0u;
+        cur[tid] = 0u;
+    }
+    __syncthreads();
+    for (uint32_t p = tid; p < pairs; p += blockDim.x) {
+        const int32_t slot = pair_slot[static_cast<size_t>(p / top_k) * pair_stride + p % top_k];
+        if (slot >= 0) {
+            atomicAdd(&cnt[slot], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t pos = 0u;
+        uint32_t nb = 0u;
+        for (uint32_t e = 0; e < num_experts; ++e) {
+            first[e] = pos;
+            bfirst[e] = nb;
+            pos += cnt[e];
+            nb += (cnt[e] + kExpBatch - 1u) / kExpBatch;
+        }
+        batch[0] = static_cast<int32_t>(nb);
+    }
+    __syncthreads();
+    for (uint32_t p = tid; p < pairs; p += blockDim.x) {
+        const int32_t slot = pair_slot[static_cast<size_t>(p / top_k) * pair_stride + p % top_k];
+        if (slot >= 0) {
+            order[first[slot] + atomicAdd(&cur[slot], 1u)] = static_cast<int32_t>(p);
+        }
+    }
+    if (tid < num_experts) {
+        const uint32_t n = cnt[tid];
+        for (uint32_t i = 0; i * kExpBatch < n; ++i) {
+            int32_t* row = batch + 4u * (1u + bfirst[tid] + i);
+            row[0] = static_cast<int32_t>(tid);
+            row[1] = static_cast<int32_t>(first[tid] + i * kExpBatch);
+            row[2] = static_cast<int32_t>(n - i * kExpBatch < kExpBatch ? n - i * kExpBatch : kExpBatch);
+            row[3] = 0;
+        }
+    }
+}
+
+// First half of a routed expert for a batch of pairs of one expert:
+// hid = aq(act(W1 x)) from the packed MXFP4 record in the pool, where act is
 // relu(16 tanh(v / 16))^2 rounded to BF16 and aq the MXFP8 quantisation over
 // 32 values (mode bit 1). `x` is the already quantised latent input.
-// Grid: [hidden / 256, tokens * top_k]; 256 threads, one output row each, so a
-// warp is exactly one quantisation block.
-__global__ void nemo_exp_w1(const uint8_t* pool, const int32_t* pair_slot, const uint16_t* x, uint16_t* hid,
-                            uint32_t latent, uint32_t hidden, uint32_t top_k, uint32_t pair_stride, uint32_t mode,
+// Grid: [hidden / 256, batches]; 256 threads, one hidden row each, so a warp is
+// one quantisation block. latent <= 768.
+__global__ void nemo_exp_w1(const uint8_t* pool, const int32_t* order, const int32_t* batch, const uint16_t* x,
+                            uint16_t* hid, uint32_t latent, uint32_t hidden, uint32_t top_k, uint32_t mode,
                             uint32_t rec_bytes) {
-    __shared__ float xs[1024];
-    const uint32_t tok = blockIdx.y / top_k;
-    const uint32_t j = blockIdx.y % top_k;
-    const int32_t slot = pair_slot[static_cast<size_t>(tok) * pair_stride + j];
-    if (slot < 0) {
+    __shared__ float xs[kExpBatch][768];
+    if (blockIdx.y >= static_cast<uint32_t>(batch[0])) {
         return;
     }
-    for (uint32_t c = threadIdx.x; c < latent; c += blockDim.x) {
-        xs[c] = bf2f(x[static_cast<size_t>(tok) * latent + c]);
+    const int32_t* b = batch + 4u * (1u + blockIdx.y);
+    const uint32_t slot = static_cast<uint32_t>(b[0]);
+    const int32_t* pairs = order + b[1];
+    const uint32_t n = static_cast<uint32_t>(b[2]);
+    for (uint32_t c = threadIdx.x; c < kExpBatch * latent; c += blockDim.x) {
+        const uint32_t i = c / latent;
+        const uint32_t col = c % latent;
+        // Unused lanes of a short batch compute on zeros and are not stored.
+        xs[i][col] =
+            i < n ? bf2f(x[static_cast<size_t>(static_cast<uint32_t>(pairs[i]) / top_k) * latent + col]) : 0.0f;
     }
     __syncthreads();
     const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t blocks = latent / 32u;
     const uint8_t* rec = pool + static_cast<size_t>(slot) * rec_bytes;
-    const uint8_t* wr = rec + static_cast<size_t>(row) * (latent / 2u);
+    const uint64_t* wr = reinterpret_cast<const uint64_t*>(rec + static_cast<size_t>(row) * (latent / 2u));
     const uint8_t* sr = rec + static_cast<size_t>(hidden) * (latent / 2u) + static_cast<size_t>(row) * blocks;
-    float h = 0.0f;
-    for (uint32_t b = 0; b < blocks; ++b) {
-        h = fmaf(fp4_dot32(wr + b * 16u, xs + b * 32u), fp4_block_scale(sr[b]), h);
+    float h[kExpBatch];
+    for (uint32_t i = 0; i < kExpBatch; ++i) {
+        h[i] = 0.0f;
     }
-    const float t = fmaxf(16.0f * tanhf(h * (1.0f / 16.0f)), 0.0f);
-    float v = round_bf(t * t);
-    if ((mode & 2u) != 0u) {
-        float amax = v;
-        for (int o = 16; o > 0; o >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    for (uint32_t blk = 0; blk < blocks; ++blk) {
+        float part[kExpBatch];
+        for (uint32_t i = 0; i < kExpBatch; ++i) {
+            part[i] = 0.0f;
         }
-        const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-        const uint32_t exponent = (bits >> 23) & 0xFFu;
-        const uint32_t mantissa = bits & 0x7FFFFFu;
-        uint32_t e8m0 = exponent + ((mantissa != 0u && (exponent != 0u || mantissa > 0x400000u)) ? 1u : 0u);
-        if (e8m0 > 254u) {
-            e8m0 = 254u;
+        for (uint32_t half = 0; half < 2u; ++half) {
+            const uint64_t bits = wr[blk * 2u + half];
+            for (uint32_t k = 0; k < 16u; ++k) {
+                const float w = fp4_x2(static_cast<uint32_t>(bits >> (4u * k)) & 15u);
+                const uint32_t col = blk * 32u + half * 16u + k;
+                for (uint32_t i = 0; i < kExpBatch; ++i) {
+                    part[i] = fmaf(w, xs[i][col], part[i]);
+                }
+            }
         }
-        if (e8m0 == 0u) {
-            v = 0.0f;
-        } else {
-            const int shift = static_cast<int>(e8m0) - 127;
-            v = ldexpf(round_e4m3(ldexpf(v, -shift)), shift);
+        const float scale = fp4_block_scale(sr[blk]);
+        for (uint32_t i = 0; i < kExpBatch; ++i) {
+            h[i] = fmaf(part[i], scale, h[i]);
         }
     }
-    hid[(static_cast<size_t>(tok) * top_k + j) * hidden + row] = f2bf(v);
+    for (uint32_t i = 0; i < kExpBatch; ++i) {
+        const float t = fmaxf(16.0f * tanhf(h[i] * (1.0f / 16.0f)), 0.0f);
+        float v = round_bf(t * t);
+        if ((mode & 2u) != 0u) {
+            float amax = v;
+            for (int o = 16; o > 0; o >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+            }
+            const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+            const uint32_t exponent = (bits >> 23) & 0xFFu;
+            const uint32_t mantissa = bits & 0x7FFFFFu;
+            uint32_t e8m0 = exponent + ((mantissa != 0u && (exponent != 0u || mantissa > 0x400000u)) ? 1u : 0u);
+            if (e8m0 > 254u) {
+                e8m0 = 254u;
+            }
+            if (e8m0 == 0u) {
+                v = 0.0f;
+            } else {
+                const int shift = static_cast<int>(e8m0) - 127;
+                v = ldexpf(round_e4m3(ldexpf(v, -shift)), shift);
+            }
+        }
+        if (i < n) {
+            hid[static_cast<size_t>(pairs[i]) * hidden + row] = f2bf(v);
+        }
+    }
 }
 
-// Second half, per pair: ypair = W2 hid (F32, unweighted). Grid:
-// [ceil(latent / 256), tokens * top_k]; 256 threads, one output row each, with
-// the pair's hidden vector in shared memory.
-__global__ void nemo_exp_w2(const uint8_t* pool, const int32_t* pair_slot, const uint16_t* hid, float* ypair,
-                            uint32_t latent, uint32_t hidden, uint32_t top_k, uint32_t pair_stride,
-                            uint32_t rec_bytes) {
-    __shared__ float hs[4096];
-    const uint32_t tok = blockIdx.y / top_k;
-    const uint32_t j = blockIdx.y % top_k;
-    const int32_t slot = pair_slot[static_cast<size_t>(tok) * pair_stride + j];
-    if (slot < 0) {
+// Second half for the same batches: ypair = W2 hid (F32, unweighted), four
+// pairs at a time with their hidden vectors in shared memory. Grid:
+// [ceil(latent / 256), batches]; 256 threads, one output row each. hidden <= 4096.
+__global__ void nemo_exp_w2(const uint8_t* pool, const int32_t* order, const int32_t* batch, const uint16_t* hid,
+                            float* ypair, uint32_t latent, uint32_t hidden, uint32_t rec_bytes) {
+    constexpr uint32_t kGroup = 4u;
+    __shared__ uint16_t hs[kGroup][4096];
+    if (blockIdx.y >= static_cast<uint32_t>(batch[0])) {
         return;
     }
-    const size_t pair = static_cast<size_t>(tok) * top_k + j;
-    for (uint32_t c = threadIdx.x; c < hidden; c += blockDim.x) {
-        hs[c] = bf2f(hid[pair * hidden + c]);
-    }
-    __syncthreads();
+    const int32_t* b = batch + 4u * (1u + blockIdx.y);
+    const uint32_t slot = static_cast<uint32_t>(b[0]);
+    const int32_t* pairs = order + b[1];
+    const uint32_t n = static_cast<uint32_t>(b[2]);
     const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= latent) {
-        return;
-    }
     const uint32_t blocks = hidden / 32u;
     const size_t w2_off = static_cast<size_t>(hidden) * (latent / 2u) + static_cast<size_t>(hidden) * (latent / 32u);
     const uint8_t* rec = pool + static_cast<size_t>(slot) * rec_bytes;
-    const uint8_t* wr = rec + w2_off + static_cast<size_t>(row) * (hidden / 2u);
+    const uint64_t* wr = reinterpret_cast<const uint64_t*>(rec + w2_off + static_cast<size_t>(row) * (hidden / 2u));
     const uint8_t* sr = rec + w2_off + static_cast<size_t>(latent) * (hidden / 2u) + static_cast<size_t>(row) * blocks;
-    float acc = 0.0f;
-    for (uint32_t b = 0; b < blocks; ++b) {
-        acc = fmaf(fp4_dot32(wr + b * 16u, hs + b * 32u), fp4_block_scale(sr[b]), acc);
+    for (uint32_t base = 0; base < n; base += kGroup) {
+        for (uint32_t c = threadIdx.x; c < kGroup * hidden; c += blockDim.x) {
+            const uint32_t i = c / hidden;
+            hs[i][c % hidden] =
+                base + i < n ? hid[static_cast<size_t>(pairs[base + i]) * hidden + c % hidden] : uint16_t{0};
+        }
+        __syncthreads();
+        if (row < latent) {
+            float acc[kGroup];
+            for (uint32_t i = 0; i < kGroup; ++i) {
+                acc[i] = 0.0f;
+            }
+            for (uint32_t blk = 0; blk < blocks; ++blk) {
+                float part[kGroup];
+                for (uint32_t i = 0; i < kGroup; ++i) {
+                    part[i] = 0.0f;
+                }
+                for (uint32_t half = 0; half < 2u; ++half) {
+                    const uint64_t bits = wr[blk * 2u + half];
+                    for (uint32_t k = 0; k < 16u; ++k) {
+                        const float w = fp4_x2(static_cast<uint32_t>(bits >> (4u * k)) & 15u);
+                        const uint32_t col = blk * 32u + half * 16u + k;
+                        for (uint32_t i = 0; i < kGroup; ++i) {
+                            part[i] = fmaf(w, bf2f(hs[i][col]), part[i]);
+                        }
+                    }
+                }
+                const float scale = fp4_block_scale(sr[blk]);
+                for (uint32_t i = 0; i < kGroup; ++i) {
+                    acc[i] = fmaf(part[i], scale, acc[i]);
+                }
+            }
+            for (uint32_t i = 0; i < kGroup && base + i < n; ++i) {
+                ypair[static_cast<size_t>(pairs[base + i]) * latent + row] = acc[i];
+            }
+        }
+        __syncthreads();
     }
-    ypair[pair * latent + row] = acc;
 }
 
 // y[token] = sum over its pairs, in routing order, of weight * ypair (F32).

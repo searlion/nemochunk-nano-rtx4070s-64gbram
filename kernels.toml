@@ -99,6 +99,7 @@ entries = [
     "nemo_lex_lut",
     "nemo_moe_route",
     "nemo_exp_fetch",
+    "nemo_exp_group",
     "nemo_exp_w1",
     "nemo_exp_w2",
     "nemo_exp_sum",
