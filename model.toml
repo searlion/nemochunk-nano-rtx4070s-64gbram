@@ -55,16 +55,16 @@ supported_cpu_isas = [
 description = "All 40 blocks, single-token decode, CPU routed experts"
 topology = "cpu_all"
 kv_mode = "direct"
-workload = "workloads/serve.toml"
-guard = "workloads/guard.toml"
+workload = "workloads/chat.toml"
+guard = "workloads/slice_guard.toml"
 
 [profiles.block0]
 description = "First 5 blocks (GDP, dense FFN, DSA, MoE) for bring-up against the oracle"
 num_blocks = 5
 topology = "cpu_all"
 kv_mode = "direct"
-workload = "workloads/guard.toml"
-guard = "workloads/guard.toml"
+workload = "workloads/slice_guard.toml"
+guard = "workloads/slice_guard.toml"
 
 [profiles.block0_exact]
 description = "block0 without activation/KV/weight quantisation: tight numeric check against the oracle"
@@ -74,5 +74,34 @@ fp8_kv = false
 fp8_weights = false
 topology = "cpu_all"
 kv_mode = "direct"
-workload = "workloads/guard.toml"
+workload = "workloads/slice_guard.toml"
+guard = "workloads/slice_guard.toml"
+
+[profiles.agent]
+description = "Long agentic sessions: experts pinned in RAM, chunked GPU prefill, sparse-attention index for long context"
+topology = "uva"
+max_tokens = 1024
+serve_max_context = 32768
+kv_mode = "direct"
+workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
+
+[profiles.block0_agent]
+description = "block0 with chunked GPU prefill and a tiny sparse-attention top-k, to exercise the indexer against the oracle"
+num_blocks = 5
+topology = "uva"
+max_tokens = 16
+serve_max_context = 256
+dsa_topk = 8
+kv_mode = "direct"
+workload = "workloads/slice_guard.toml"
+guard = "workloads/slice_guard.toml"
+
+[profiles.agent_seq]
+description = "agent without chunked prefill (prompts walk the decode graph): the reference the chunked path is checked against"
+topology = "uva"
+max_tokens = 1
+serve_max_context = 32768
+kv_mode = "direct"
+workload = "workloads/chat.toml"
+guard = "workloads/slice_guard.toml"

@@ -92,5 +92,16 @@ entries = [
     "nemo_dsa_attend",
     "nemo_moe_publish",
     "nemo_rms_f32",
+    "nemo_layernorm",
+    "nemo_idx_append",
+    "nemo_idx_score",
+    "nemo_idx_select",
+    "nemo_lex_lut",
+    "nemo_moe_route",
+    "nemo_exp_fetch",
+    "nemo_exp_w1",
+    "nemo_exp_w2",
+    "nemo_exp_sum",
+    "nemo_gather_last",
 ]
 sha256 = {}

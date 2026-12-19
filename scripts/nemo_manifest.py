@@ -1,9 +1,17 @@
-"""edge-1 manifest for NemoChonk-Nano-95B-A7B: text trunk, single-token decode.
+"""edge-1 manifest for the NemoChonk-Nano-95B-A7B text trunk.
 
-Topology `cpu_all`: every dense weight is resident in VRAM, the routed experts
-stay in the checkpoint's own page-cache mapping (`pin_strategy: "none"`) and are
-evaluated by the CPU worker, which runs while the GPU does the block's mixer and
-shared expert. See docs/architecture.md for the maths.
+Every dense weight is resident in VRAM. The routed experts stay in host RAM in
+the checkpoint's packed MXFP4 layout, one copy, used two ways:
+
+- `decode` (one token): the CPU worker evaluates the ten chosen experts while the
+  GPU does the block's mixer and shared expert.
+- `prefill` (a chunk of tokens, topology `uva` only): the GPU copies the records
+  the chunk needs from pinned host memory into a VRAM pool and evaluates them
+  itself; no CPU worker is involved.
+
+Topology `cpu_all` leaves the experts in an unpinned page-cache mapping
+(`pin_strategy: "none"`), which the GPU cannot read: prompts are then walked
+through the decode graph one token at a time. See docs/architecture.md for the maths.
 
 Standard library only (the scripts must not depend on NumPy or kern-edge sources).
 """
@@ -19,6 +27,7 @@ MIXERS = {"M": "gdp", "*": "dsa"}
 FFNS = {"-": "dense", "E": "moe"}
 MAX_EXPERT_BUFS = 32
 CPU_ARGS_BYTES = 8 * MAX_EXPERT_BUFS + 4 * 8 + 8 + 8 * 4
+PAIR_STRIDE = 16  # slots per token in the (token, expert) pair tables
 
 
 def read_headers(checkpoint: Path) -> dict[str, dict[str, Any]]:
@@ -185,6 +194,9 @@ def build_manifest(
     act_quant: bool,
     fp8_kv: bool,
     fp8_weights: bool,
+    pin_experts: bool = False,
+    max_tokens: int = 1,
+    dsa_topk: int | None = None,
 ) -> dict[str, Any]:
     mods = build_index.get("modules", {})
     for req in ("nemo_core", "nemo_moe_cpu"):
@@ -215,10 +227,21 @@ def build_manifest(
     cdim = q_dim + k_dim + v_dim
     heads, head_dim = int(params["n_heads"]), int(params["head_dim"])
     dsa_q = heads * head_dim
-    if max_context > 2048 or max_context > int(params["dsa"]["topk"]):
-        raise SystemExit("This profile attends to every cached token: max_context must be <= 2048.")
-    if head_dim != 256 or n_exp > 512 or top_k > 16:
-        raise SystemExit("Kernel limits: head_dim 256, at most 512 experts, top_k <= 16.")
+    dsa = params["dsa"]
+    # Sparse attention attends the `topk` best cached tokens as ranked by each
+    # layer's indexer; up to `topk` tokens of context that is every token.
+    topk = int(dsa_topk if dsa_topk is not None else dsa["topk"])
+    iheads, ihd, ieps = int(dsa["n_heads"]), int(dsa["head_dim"]), float(dsa["norm_eps"])
+    use_index = max_context > topk
+    if kd > 128 or kd % 8 or heads % 4:
+        raise SystemExit("Kernel limits: GDP key dim <= 128 and a multiple of 8, attention heads a multiple of 4.")
+    if head_dim != 256 or n_exp > 512 or top_k > 16 or topk > 2048 or ihd != 128 or iheads > 8:
+        raise SystemExit("Kernel limits: head_dim 256, at most 512 experts, top_k <= 16, dsa topk <= 2048, index head 128.")
+    if ehid % 256 or ehid // 32 != 128 or latent % 32 or latent > 1024:
+        raise SystemExit("GPU expert kernels assume expert hidden 4096 and a latent of at most 1024, a multiple of 32.")
+    gpu_prefill = pin_experts and max_tokens > 1
+    if max_tokens > 1 and not pin_experts:
+        raise SystemExit("Chunked prefill needs the experts readable by the GPU: use topology `uva`.")
 
     blocks = parse_blocks(params["hybrid_layer_pattern"])
     if num_blocks is not None:
@@ -243,13 +266,14 @@ def build_manifest(
     )
     mb.add_arena(
         "ram_exp",
-        {"tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "none", "respect_ram_budget": True},
+        {"tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" if pin_experts else "none", "respect_ram_budget": True},
     )
     mb.add_arena("mailbox", {"tier": "host_mapped", "numa": "gpu_local", "coherent": True})
 
-    mb.add_var("tokens", {"max": 1, "role": "total_tokens", "graph_mode": "bucket", "buckets": [1]})
+    tok_buckets = sorted({b for b in (1, 16, 64, 256, 1024, max_tokens) if b <= max_tokens})
+    mb.add_var("tokens", {"max": max_tokens, "role": "total_tokens", "graph_mode": "bucket", "buckets": tok_buckets})
     mb.add_var("seqs", {"max": 1, "role": "num_seqs", "graph_mode": "update_node"})
-    ctx_buckets = sorted({b for b in (256, 512, 1024, 2048, max_context) if b <= max_context})
+    ctx_buckets = sorted({b for b in (256, 512, 1024, 2048, 8192, 32768, max_context) if b <= max_context})
     mb.add_var("max_ctx", {"max": max_context, "role": "max_context", "graph_mode": "update_node", "buckets": ctx_buckets})
 
     for name in ("nemo_core", "nemo_moe_cpu"):
@@ -262,15 +286,22 @@ def build_manifest(
         mb.add_buffer(name, {"arena": "vram", "dtype": dtype, "shape": shape, "kind": "workspace", **extra})
         return name
 
+    def per_tokens(n: int, per_block: int) -> dict[str, Any]:
+        """Grid size covering `tokens * n` items at `per_block` a block."""
+        return {"ceil_div": [{"mul": ["tokens", n]}, per_block]}
+
     # ---- serving-protocol buffers --------------------------------------
     mb.add_buffer("token_ids", {"arena": "vram", "dtype": "i64", "shape": ["tokens"], "kind": "input", "fill": "input_tokens"})
     mb.add_buffer("position", {"arena": "vram", "dtype": "i32", "shape": ["tokens"], "kind": "input", "fill": "position"})
-    mb.add_buffer("logits", {"arena": "vram", "dtype": "f32", "shape": ["tokens", "VOCAB"], "kind": "output", "fill": "logits"})
+    # [0, number of real tokens]: a chunk shorter than its bucket is padded.
+    mb.add_buffer("cu_seqlens", {"arena": "vram", "dtype": "i32", "shape": [2], "kind": "input", "fill": "cu_seqlens"})
+    mb.add_buffer("logits", {"arena": "vram", "dtype": "f32", "shape": [1, "VOCAB"], "kind": "output", "fill": "logits"})
 
     # ---- workspaces ----------------------------------------------------
-    work("streams", "bf16", [nres, "DIM"])
+    work("streams", "bf16", ["tokens", nres, "DIM"])
     for name in ("x_mix", "x_q", "mix_out", "hidden"):
         work(name, "bf16", ["tokens", "DIM"])
+    work("hidden_last", "bf16", [1, "DIM"])
     if gdp_blocks:
         work("gdp_qkvg", "bf16", ["tokens", cdim + gate_dim])
         work("gdp_db", "bf16", ["tokens", vh * (1 + nh)])
@@ -282,8 +313,16 @@ def build_manifest(
         work("dsa_qkv", "bf16", ["tokens", dsa_q + 2 * head_dim])
         work("dsa_o", "bf16", ["tokens", dsa_q])
         work("dsa_oq", "bf16", ["tokens", dsa_q])
+        work("dsa_sel", "i32", ["tokens", topk])
         for name in ("st.dsa_k", "st.dsa_v"):
             mb.add_buffer(name, {"arena": "vram", "dtype": "bf16", "shape": [len(dsa_blocks), max_context, head_dim], "kind": "carry"})
+        if use_index:
+            mb.add_buffer("st.dsa_i", {"arena": "vram", "dtype": "bf16", "shape": [len(dsa_blocks), max_context, ihd], "kind": "carry"})
+            work("idx_x", "bf16", ["tokens", "DIM"])
+            work("idx_xq", "bf16", ["tokens", "DIM"])
+            work("idx_q", "bf16", ["tokens", iheads * ihd])
+            work("idx_kw", "bf16", ["tokens", ihd + iheads])
+            work("idx_score", "f32", ["tokens", max_context])
     if any(b["ffn"] != "none" for b in blocks):
         hid = max([dense_hidden] * any(b["ffn"] == "dense" for b in blocks) + [shared_hidden] * bool(moe_blocks))
         work("x_ffn", "bf16", ["tokens", "DIM"])
@@ -302,33 +341,48 @@ def build_manifest(
         mb.add_buffer("mb.ids", {"arena": "mailbox", "dtype": "i32", "shape": [16], "align": 64, "kind": "workspace"})
         mb.add_buffer("mb.w", {"arena": "mailbox", "dtype": "f32", "shape": [16], "align": 64, "kind": "workspace"})
         mb.add_buffer("mb.y", {"arena": "mailbox", "dtype": "f32", "shape": [latent], "align": 64, "kind": "workspace"})
+        if gpu_prefill:
+            mb.add_buffer("exp.rank", {"arena": "vram", "dtype": "i32", "shape": [n_exp], "kind": "carry"})
+            work("exp_need", "u32", [n_exp])
+            work("exp_pool", "u8", [n_exp, rec_bytes])
+            work("pair_slot", "i32", ["tokens", PAIR_STRIDE])
+            work("pair_w", "f32", ["tokens", PAIR_STRIDE])
+            work("moe_latent_q", "bf16", ["tokens", latent])
+            work("exp_hid", "bf16", ["tokens", top_k, ehid])
+            work("exp_ypair", "f32", ["tokens", top_k, latent])
+            work("routed_y", "f32", ["tokens", latent])
 
     # ---- ops -------------------------------------------------------------
-    bf, fl = "buffer<bf16>@vram", "buffer<f32>@vram"
+    bf, fl, iv = "buffer<bf16>@vram", "buffer<f32>@vram", "buffer<i32>@vram"
     mb.add_op("gemm", {"params": [f"in {bf}", f"in {bf}", f"out {bf}", "u32", "u32", "u32"], "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn"}]}})
     mb.add_op("gemm_f32", {"params": [f"in {bf}", f"in {bf}", f"out {fl}", "u32", "u32", "u32"], "impl": {"launches": [{"entry": "extern:cublaslt_bf16_tn_f32"}]}})
+
+    def launch(entry: str, grid: Any, block: int) -> dict[str, Any]:
+        return {"module": "nemo_core", "entry": entry, "grid": grid if isinstance(grid, list) else [grid, 1, 1], "block": [block, 1, 1]}
+
     mb.add_op(
         "embed_wide",
         {
-            "params": ["in buffer<i64>@vram", "in buffer<i32>@vram", "in buffer<bf16>@ram_pool", f"out {bf}", "u32", "u32", "u32", "u32"],
-            "impl": {"launches": [module_launch("nemo_embed_wide", -(-dim // 256), 256)]},
+            "params": ["in buffer<i64>@vram", f"in {iv}", "in buffer<bf16>@ram_pool", f"out {bf}", "u32", "u32", "u32", "u32", "u32"],
+            "impl": {"launches": [launch("nemo_embed_wide", per_tokens(dim, 256), 256)]},
         },
     )
-    mb.add_op("wide_read", {"params": [f"in {bf}", f"in {bf}", f"in {bf}", f"out {bf}", "u32", "u32", "f32"], "impl": {"launches": [module_launch("nemo_wide_read", 1, 512)]}})
+    mb.add_op("wide_read", {"params": [f"in {bf}", f"in {bf}", f"in {bf}", f"out {bf}", "u32", "u32", "f32"], "impl": {"launches": [launch("nemo_wide_read", "tokens", 512)]}})
     mb.add_op(
         "wide_write",
         {
-            "params": [f"inout {bf}", f"in {bf}", f"in {bf}", f"in {bf}", f"in {bf}", "u32", "u32", "f32", "u32"],
-            "impl": {"launches": [module_launch("nemo_wide_write", -(-dim // 256), 256)]},
+            "params": [f"inout {bf}", f"in {bf}", f"in {bf}", f"in {bf}", f"in {bf}", "u32", "u32", "f32", "u32", "u32"],
+            "impl": {"launches": [launch("nemo_wide_write", per_tokens(dim, 256), 256)]},
         },
     )
+    mb.add_op("gather_last", {"params": [f"in {bf}", f"out {bf}", "u32", f"in {iv}"], "impl": {"launches": [launch("nemo_gather_last", -(-dim // 256), 256)]}})
 
     def act_op(n: int) -> str:
         name = f"act_quant_{n}"
         if n not in em.act_ops:
             if n % 32:
                 raise SystemExit(f"act_quant width {n} is not a multiple of 32.")
-            mb.add_op(name, {"params": [f"in {bf}", f"out {bf}", "u32", "f32", "u32"], "impl": {"launches": [module_launch("nemo_act_quant", -(-(n // 32) // 128), 128)]}})
+            mb.add_op(name, {"params": [f"in {bf}", f"out {bf}", "u32", "f32", "u32", "u32"], "impl": {"launches": [launch("nemo_act_quant", per_tokens(n // 32, 128), 128)]}})
             em.act_ops.add(n)
         return name
 
@@ -339,25 +393,50 @@ def build_manifest(
         mode = (1 if act else 0) | q_mode
         if mode == 0:
             return src
-        em.call(label, act_op(n), [buf(src), buf(dst), u32(n), f32(clamp), u32(mode)])
+        em.call(label, act_op(n), [buf(src), buf(dst), u32(n), f32(clamp), u32(mode), {"var": "tokens"}])
         return dst
 
+    cu = buf("cu_seqlens")
     if gdp_blocks:
-        mb.add_op("zero_bf16", {"params": [f"out {bf}", "u32"], "impl": {"launches": [module_launch("nemo_zero_u32", -(-(len(gdp_blocks) * 3 * cdim // 2) // 256), 256)]}})
-        mb.add_op("zero_f32", {"params": [f"out {fl}", "u32"], "impl": {"launches": [module_launch("nemo_zero_u32", -(-(len(gdp_blocks) * vh * vd * kd) // 256), 256)]}})
-        mb.add_op("gdp_conv", {"params": [f"in {bf}", f"inout {bf}", f"in {bf}", f"out {bf}", "u32"], "impl": {"launches": [module_launch("nemo_gdp_conv", -(-cdim // 256), 256)]}})
+        mb.add_op("zero_bf16", {"params": [f"out {bf}", "u32"], "impl": {"launches": [launch("nemo_zero_u32", -(-(len(gdp_blocks) * 3 * cdim // 2) // 256), 256)]}})
+        mb.add_op("zero_f32", {"params": [f"out {fl}", "u32"], "impl": {"launches": [launch("nemo_zero_u32", -(-(len(gdp_blocks) * vh * vd * kd) // 256), 256)]}})
+        mb.add_op("gdp_conv", {"params": [f"in {bf}", f"inout {bf}", f"in {bf}", f"out {bf}", "u32", "u32", f"in {iv}"], "impl": {"launches": [launch("nemo_gdp_conv", -(-cdim // 256), 256)]}})
         mb.add_op(
             "gdp_recur",
             {
-                "params": [f"in {bf}", f"in {bf}", f"in {bf}", f"in {bf}", f"inout {fl}", f"in {bf}", f"in {bf}", f"out {bf}", "u32", "u32", "u32", "u32", "f32"],
-                "impl": {"launches": [module_launch("nemo_gdp_recur", vh, vd)]},
+                "params": [f"in {bf}", f"in {bf}", f"in {bf}", f"in {bf}", f"inout {fl}", f"in {bf}", f"in {bf}", f"out {bf}", "u32", "u32", "u32", "u32", "f32", "u32", f"in {iv}"],
+                "impl": {"launches": [launch("nemo_gdp_recur", vh, vd * 8)]},
             },
         )
     if dsa_blocks:
-        mb.add_op("dsa_append", {"params": [f"in {bf}", f"inout {bf}", f"inout {bf}", "in buffer<i32>@vram", "u32", "u32", "u32"], "impl": {"launches": [module_launch("nemo_dsa_append", 1, 32)]}})
-        mb.add_op("dsa_attend", {"params": [f"in {bf}", f"in {bf}", f"in {bf}", "in buffer<i32>@vram", f"out {bf}", "u32", "u32"], "impl": {"launches": [module_launch("nemo_dsa_attend", heads, head_dim)]}})
+        mb.add_op(
+            "dsa_append",
+            {"params": [f"in {bf}", f"inout {bf}", f"inout {bf}", f"in {iv}", "u32", "u32", "u32", "u32", f"in {iv}"], "impl": {"launches": [launch("nemo_dsa_append", "tokens", 32)]}},
+        )
+        mb.add_op(
+            "dsa_attend",
+            {
+                "params": [f"in {bf}", f"in {bf}", f"in {bf}", f"in {iv}", f"out {bf}", "u32", "u32", "u32", f"in {iv}", f"in {iv}", "u32"],
+                "impl": {"launches": [launch("nemo_dsa_attend", [heads // 4, "tokens", 1], head_dim)]},
+            },
+        )
+        if use_index:
+            mb.add_op("layernorm", {"params": [f"in {bf}", f"in {bf}", f"out {bf}", "u32", "f32"], "impl": {"launches": [launch("nemo_layernorm", "tokens", 1024)]}})
+            mb.add_op(
+                "idx_append",
+                {"params": [f"in {bf}", f"in {bf}", f"inout {bf}", f"in {iv}", "u32", "u32", "u32", "f32", f"in {iv}"], "impl": {"launches": [launch("nemo_idx_append", "tokens", ihd)]}},
+            )
+            mb.add_op(
+                "idx_score",
+                {
+                    "params": [f"in {bf}", f"in {bf}", f"in {bf}", f"in {iv}", f"out {fl}", "u32", "u32", "u32", "u32", "u32", f"in {iv}"],
+                    "impl": {"launches": [launch("nemo_idx_score", [-(-max_context // 256), "tokens", 1], 256)]},
+                },
+            )
+            mb.add_op("idx_select", {"params": [f"in {fl}", f"in {iv}", f"out {iv}", "u32", "u32", f"in {iv}"], "impl": {"launches": [launch("nemo_idx_select", "tokens", 1024)]}})
 
     expert_bufs: list[str] = []
+    slot_bufs: list[tuple[str, str, int]] = []  # per MoE slot: first buffer, second buffer, records in the first
     split_slot, split_records = 0xFFFFFFFF, 0
     if moe_blocks:
         mb_f, mb_i, mb_u = "buffer<f32>@mailbox", "buffer<i32>@mailbox", "buffer<u64>@mailbox"
@@ -365,11 +444,11 @@ def build_manifest(
             "moe_publish",
             {
                 "params": [f"in {fl}", f"in {fl}", f"in {bf}", f"out {mb_f}", f"out {mb_i}", f"out {mb_f}", f"out {mb_u}", f"out {mb_u}", "u32", "u32", "u32", "u32", "f32"],
-                "impl": {"launches": [module_launch("nemo_moe_publish", 1, 512)]},
+                "impl": {"launches": [launch("nemo_moe_publish", 1, 512)]},
             },
         )
         mb.add_op("moe_wait", {"params": [f"in {mb_u}"], "impl": {"launches": [{"entry": "memop:wait_u64_ge", "args": [{"param": 0}, {"u64": 1}]}]}})
-        mb.add_op("rms_f32", {"params": [f"in {mb_f}", f"in {bf}", f"out {bf}", "u32", "f32"], "impl": {"launches": [module_launch("nemo_rms_f32", 1, 256)]}})
+        mb.add_op("rms_f32", {"params": [f"in {mb_f}", f"in {bf}", f"out {bf}", "u32", "f32"], "impl": {"launches": [launch("nemo_rms_f32", 1, 256)]}})
 
         for slot, blk in enumerate(moe_blocks):
             runs = expert_buffers(tensors, blk["ffn_idx"], n_exp)
@@ -377,10 +456,13 @@ def build_manifest(
                 if split_slot != 0xFFFFFFFF:
                     raise SystemExit("More than one MoE layer straddles a shard boundary.")
                 split_slot, split_records = slot, len(runs[0]) // 4
-            for part, names in enumerate(runs):
+            names = []
+            for part, tnames in enumerate(runs):
                 name = f"ram.exp.{blk['ffn_idx']}" + ("" if len(runs) == 1 else "ab"[part])
-                em.weight(name, "u8", [len(names) // 4, rec_bytes], names, arena="ram_exp")
+                em.weight(name, "u8", [len(tnames) // 4, rec_bytes], tnames, arena="ram_exp")
                 expert_bufs.append(name)
+                names.append(name)
+            slot_bufs.append((names[0], names[-1], len(runs[0]) // 4))
         if len(expert_bufs) > MAX_EXPERT_BUFS:
             raise SystemExit(f"{len(expert_bufs)} expert buffers exceed the kernel's {MAX_EXPERT_BUFS} slots.")
         nb = len(expert_bufs)
@@ -411,15 +493,45 @@ def build_manifest(
                 "signal": {"buf": "mb.done", "mode": "store_release_u64", "value": 1},
             },
         )
+        if gpu_prefill:
+            u8v, u8h, uv = "buffer<u8>@vram", "buffer<u8>@ram_exp", "buffer<u32>@vram"
+            mb.add_op("lex_lut", {"params": [f"out {iv}", "u32"], "impl": {"launches": [launch("nemo_lex_lut", -(-n_exp // 256), 256)]}})
+            mb.add_op("zero_need", {"params": [f"out {uv}", "u32"], "impl": {"launches": [launch("nemo_zero_u32", -(-n_exp // 256), 256)]}})
+            mb.add_op(
+                "moe_route",
+                {
+                    "params": [f"in {fl}", f"in {fl}", f"in {iv}", f"out {iv}", f"out {fl}", f"inout {uv}", "u32", "u32", "f32", "u32", f"in {iv}"],
+                    "impl": {"launches": [launch("nemo_moe_route", "tokens", 512)]},
+                },
+            )
+            mb.add_op(
+                "exp_fetch",
+                {
+                    "params": [f"in {u8h}", f"in {u8h}", f"out {u8v}", f"in {uv}", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_fetch", [-(-rec_bytes // (16 * 256)), n_exp, 1], 256)]},
+                },
+            )
+            mb.add_op(
+                "exp_w1",
+                {
+                    "params": [f"in {u8v}", f"in {iv}", f"in {bf}", f"out {bf}", "u32", "u32", "u32", "u32", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_w1", [ehid // 256, {"mul": ["tokens", top_k]}, 1], 256)]},
+                },
+            )
+            mb.add_op(
+                "exp_w2",
+                {
+                    "params": [f"in {u8v}", f"in {iv}", f"in {bf}", f"out {fl}", "u32", "u32", "u32", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_w2", [-(-latent // 256), {"mul": ["tokens", top_k]}, 1], 256)]},
+                },
+            )
+            mb.add_op(
+                "exp_sum",
+                {"params": [f"in {fl}", f"in {iv}", f"in {fl}", f"out {fl}", "u32", "u32", "u32", "u32"], "impl": {"launches": [launch("nemo_exp_sum", per_tokens(latent, 256), 256)]}},
+            )
+            mb.add_op("rms_f32_v", {"params": [f"in {fl}", f"in {bf}", f"out {bf}", "u32", "f32"], "impl": {"launches": [launch("nemo_rms_f32", "tokens", 256)]}})
 
-    # ---- decode program --------------------------------------------------
     em.weight("ram.embed", "bf16", [vocab, dim], ["tok_embeddings.weight"], arena="ram_pool")
-    em.call(
-        "embed",
-        "embed_wide",
-        [buf("token_ids"), buf("position"), buf("ram.embed"), buf("streams"), {"constant": "DIM"}, u32(nres), {"var": "max_ctx"}, {"var": "seqs"}],
-        update_on=["max_ctx", "seqs"],
-    )
 
     def logits3(name: str, prefix: str) -> str:
         """[read | write | retention] logits of one wide-residual connection."""
@@ -432,125 +544,183 @@ def build_manifest(
         em.call(
             label,
             "wide_write",
-            [buf("streams"), buf(update), buf(update2 or update), buf(conn, 2 * nres), buf(conn, 4 * nres), {"constant": "DIM"}, u32(nres), f32(max_forget), u32(1 if update2 else 0)],
+            [buf("streams"), buf(update), buf(update2 or update), buf(conn, 2 * nres), buf(conn, 4 * nres), {"constant": "DIM"}, u32(nres), f32(max_forget), u32(1 if update2 else 0), {"var": "tokens"}],
         )
 
     def gemm(label: str, x: dict[str, Any], w: str, out: str, n: int, k: int, f32_out: bool = False) -> None:
         em.call(label, "gemm_f32" if f32_out else "gemm", [x, buf(w), buf(out), {"var": "tokens"}, u32(n), u32(k)])
 
-    for bi, blk in enumerate(blocks):
-        tag = f"b{bi:02d}"
-        pre = f"layers.{blk['mix']}"
-        conn = logits3(f"w.{tag}.alog", f"{pre}.attention_connection")
-        anorm = em.weight(f"w.{tag}.anorm", "bf16", [dim], [f"{pre}.attention_norm.weight"])
-        read(f"{tag}.read_mix", buf(conn), anorm, "x_mix")
+    def emit_program(gpu_experts: bool) -> list[dict[str, Any]]:
+        """The forward pass over a chunk; routed experts on the GPU or on the CPU worker."""
+        em.calls = []
+        em.call(
+            "embed",
+            "embed_wide",
+            [buf("token_ids"), cu, buf("ram.embed"), buf("streams"), {"constant": "DIM"}, u32(nres), {"var": "tokens"}, {"var": "max_ctx"}, {"var": "seqs"}],
+            update_on=["max_ctx", "seqs"],
+        )
+        for bi, blk in enumerate(blocks):
+            tag = f"b{bi:02d}"
+            pre = f"layers.{blk['mix']}"
+            conn = logits3(f"w.{tag}.alog", f"{pre}.attention_connection")
+            anorm = em.weight(f"w.{tag}.anorm", "bf16", [dim], [f"{pre}.attention_norm.weight"])
+            read(f"{tag}.read_mix", buf(conn), anorm, "x_mix")
 
-        moe_slot = None
-        if blk["ffn"] == "moe":
-            moe_slot = moe_blocks.index(blk)
-            slog = em.weight(f"w.{tag}.slog", "bf16", [nres], [f"{pre}.shortcut_moe_reader.read_logit"])
-            snorm = em.weight(f"w.{tag}.snorm", "bf16", [dim], [f"{pre}.shortcut_moe_pre_norm.weight"])
-            read(f"{tag}.read_shortcut", buf(slog), snorm, "x_sc")
-            gate = em.weight(f"w.{tag}.gate", "bf16", [n_exp, dim], [f"{pre}.gate.weight"])
-            down = em.weight(f"w.{tag}.down", "bf16", [latent, dim], [f"{pre}.routed_expert_down_proj.weight"])
-            rbias = em.weight(f"w.{tag}.rbias", "f32", [n_exp], [f"{pre}.router_biases"])
-            gemm(f"{tag}.router", buf("x_sc"), gate, "router_logits", n_exp, dim, f32_out=True)
-            gemm(f"{tag}.down_proj", buf("x_sc"), down, "moe_latent", latent, dim)
-            em.call(
-                f"{tag}.publish",
-                "moe_publish",
-                [buf("router_logits"), buf(rbias), buf("moe_latent"), buf("mb.x"), buf("mb.ids"), buf("mb.w"), buf("mb.done"), buf("mb.ready"), u32(moe_slot), u32(n_exp), u32(top_k), u32(latent), f32(routed_scale)],
-                triggers_worker="moe_worker",
-                bypass_signals=["mb.done"],
-            )
+            if blk["ffn"] == "moe":
+                moe_slot = moe_blocks.index(blk)
+                slog = em.weight(f"w.{tag}.slog", "bf16", [nres], [f"{pre}.shortcut_moe_reader.read_logit"])
+                snorm = em.weight(f"w.{tag}.snorm", "bf16", [dim], [f"{pre}.shortcut_moe_pre_norm.weight"])
+                read(f"{tag}.read_shortcut", buf(slog), snorm, "x_sc")
+                gate = em.weight(f"w.{tag}.gate", "bf16", [n_exp, dim], [f"{pre}.gate.weight"])
+                down = em.weight(f"w.{tag}.down", "bf16", [latent, dim], [f"{pre}.routed_expert_down_proj.weight"])
+                rbias = em.weight(f"w.{tag}.rbias", "f32", [n_exp], [f"{pre}.router_biases"])
+                gemm(f"{tag}.router", buf("x_sc"), gate, "router_logits", n_exp, dim, f32_out=True)
+                gemm(f"{tag}.down_proj", buf("x_sc"), down, "moe_latent", latent, dim)
+                if gpu_experts:
+                    host_a, host_b, first = slot_bufs[moe_slot]
+                    em.call(f"{tag}.zero_need", "zero_need", [buf("exp_need"), u32(n_exp)])
+                    em.call(
+                        f"{tag}.route",
+                        "moe_route",
+                        [buf("router_logits"), buf(rbias), buf("exp.rank"), buf("pair_slot"), buf("pair_w"), buf("exp_need"), u32(n_exp), u32(top_k), f32(routed_scale), u32(PAIR_STRIDE), cu],
+                    )
+                    em.call(f"{tag}.fetch", "exp_fetch", [buf(host_a), buf(host_b), buf("exp_pool"), buf("exp_need"), u32(first), u32(rec_bytes)])
+                    xq = quantise(f"{tag}.latent_quant", "moe_latent", "moe_latent_q", latent)
+                    em.call(f"{tag}.exp_w1", "exp_w1", [buf("exp_pool"), buf("pair_slot"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(PAIR_STRIDE), u32(q_mode), u32(rec_bytes)])
+                    em.call(f"{tag}.exp_w2", "exp_w2", [buf("exp_pool"), buf("pair_slot"), buf("exp_hid"), buf("exp_ypair"), u32(latent), u32(ehid), u32(top_k), u32(PAIR_STRIDE), u32(rec_bytes)])
+                    em.call(f"{tag}.exp_sum", "exp_sum", [buf("exp_ypair"), buf("pair_slot"), buf("pair_w"), buf("routed_y"), u32(latent), u32(top_k), u32(PAIR_STRIDE), {"var": "tokens"}])
+                else:
+                    em.call(
+                        f"{tag}.publish",
+                        "moe_publish",
+                        [buf("router_logits"), buf(rbias), buf("moe_latent"), buf("mb.x"), buf("mb.ids"), buf("mb.w"), buf("mb.done"), buf("mb.ready"), u32(moe_slot), u32(n_exp), u32(top_k), u32(latent), f32(routed_scale)],
+                        triggers_worker="moe_worker",
+                        bypass_signals=["mb.done"],
+                    )
 
-        if blk["mixer"] == "gdp":
-            gi = gdp_blocks.index(blk)
-            a = f"{pre}.attention"
-            wqkvg = em.weight(f"w.{tag}.qkvg", "bf16", [cdim + gate_dim, dim], [f"{a}.wq.weight", f"{a}.wk.weight", f"{a}.wv.weight", f"{a}.wo_gate.weight"])
-            wdb = em.weight(f"w.{tag}.db", "bf16", [vh * (1 + nh), dim], [f"{a}.w_decay.weight", f"{a}.w_beta.weight"])
-            wconv = em.weight(f"w.{tag}.conv", "bf16", [cdim, 4], [f"{a}.q_conv1d.weight", f"{a}.k_conv1d.weight", f"{a}.v_conv1d.weight"])
-            wdecay = em.weight(f"w.{tag}.decay", "bf16", [2 * vh], [f"{a}.decay.A_log", f"{a}.decay.dt_bias"])
-            wonorm = em.weight(f"w.{tag}.onorm", "bf16", [gate_dim], [f"{a}.o_norm.weight"])
-            wo = em.weight(f"w.{tag}.wo", "bf16", [dim, gate_dim], [f"{a}.wo.weight"])
-            gemm(f"{tag}.qkvg", buf("x_mix"), wqkvg, "gdp_qkvg", cdim + gate_dim, dim)
-            gemm(f"{tag}.decay_beta", buf("x_mix"), wdb, "gdp_db", vh * (1 + nh), dim)
-            em.call(f"{tag}.conv", "gdp_conv", [buf("gdp_qkvg"), buf("st.gdp_conv", gi * 3 * cdim * 2), buf(wconv), buf("gdp_conv"), u32(cdim)])
-            em.call(
-                f"{tag}.recur",
-                "gdp_recur",
-                [buf("gdp_conv"), buf("gdp_db"), buf(wdecay), buf(wdecay, 2 * vh), buf("st.gdp_h", gi * vh * vd * kd * 4), buf("gdp_qkvg", cdim * 2), buf(wonorm), buf("gdp_o"), u32(vh), u32(kd), u32(vd), u32(nh), f32(eps)],
-            )
-            gemm(f"{tag}.wo", buf("gdp_o"), wo, "mix_out", dim, gate_dim)
-        else:
-            di = dsa_blocks.index(blk)
-            a = f"{pre}.attention"
-            wqkv = em.fp8_weight(f"w.{tag}.qkv", [dsa_q + 2 * head_dim, dim], [f"{a}.wq", f"{a}.wk", f"{a}.wv"])
-            wo = em.fp8_weight(f"w.{tag}.wo", [dim, dsa_q], [f"{a}.wo"])
-            xin = quantise(f"{tag}.quant_in", "x_mix", "x_q", dim)
-            gemm(f"{tag}.qkv", buf(xin), wqkv, "dsa_qkv", dsa_q + 2 * head_dim, dim)
-            kv_off = di * max_context * head_dim * 2
-            em.call(f"{tag}.kv_append", "dsa_append", [buf("dsa_qkv", dsa_q * 2), buf("st.dsa_k", kv_off), buf("st.dsa_v", kv_off), buf("position"), u32(head_dim), u32(max_context), u32(1 if fp8_kv else 0)])
-            em.call(f"{tag}.attend", "dsa_attend", [buf("dsa_qkv"), buf("st.dsa_k", kv_off), buf("st.dsa_v", kv_off), buf("position"), buf("dsa_o"), u32(head_dim), u32(max_context)])
-            oq = quantise(f"{tag}.quant_o", "dsa_o", "dsa_oq", dsa_q)
-            gemm(f"{tag}.wo", buf(oq), wo, "mix_out", dim, dsa_q)
-        write(f"{tag}.write_mix", conn, "mix_out")
+            if blk["mixer"] == "gdp":
+                gi = gdp_blocks.index(blk)
+                a = f"{pre}.attention"
+                wqkvg = em.weight(f"w.{tag}.qkvg", "bf16", [cdim + gate_dim, dim], [f"{a}.wq.weight", f"{a}.wk.weight", f"{a}.wv.weight", f"{a}.wo_gate.weight"])
+                wdb = em.weight(f"w.{tag}.db", "bf16", [vh * (1 + nh), dim], [f"{a}.w_decay.weight", f"{a}.w_beta.weight"])
+                wconv = em.weight(f"w.{tag}.conv", "bf16", [cdim, 4], [f"{a}.q_conv1d.weight", f"{a}.k_conv1d.weight", f"{a}.v_conv1d.weight"])
+                wdecay = em.weight(f"w.{tag}.decay", "bf16", [2 * vh], [f"{a}.decay.A_log", f"{a}.decay.dt_bias"])
+                wonorm = em.weight(f"w.{tag}.onorm", "bf16", [gate_dim], [f"{a}.o_norm.weight"])
+                wo = em.weight(f"w.{tag}.wo", "bf16", [dim, gate_dim], [f"{a}.wo.weight"])
+                gemm(f"{tag}.qkvg", buf("x_mix"), wqkvg, "gdp_qkvg", cdim + gate_dim, dim)
+                gemm(f"{tag}.decay_beta", buf("x_mix"), wdb, "gdp_db", vh * (1 + nh), dim)
+                em.call(f"{tag}.conv", "gdp_conv", [buf("gdp_qkvg"), buf("st.gdp_conv", gi * 3 * cdim * 2), buf(wconv), buf("gdp_conv"), u32(cdim), u32(cdim + gate_dim), cu])
+                em.call(
+                    f"{tag}.recur",
+                    "gdp_recur",
+                    [buf("gdp_conv"), buf("gdp_db"), buf(wdecay), buf(wdecay, 2 * vh), buf("st.gdp_h", gi * vh * vd * kd * 4), buf("gdp_qkvg", cdim * 2), buf(wonorm), buf("gdp_o"), u32(vh), u32(kd), u32(vd), u32(nh), f32(eps), u32(cdim + gate_dim), cu],
+                )
+                gemm(f"{tag}.wo", buf("gdp_o"), wo, "mix_out", dim, gate_dim)
+            else:
+                di = dsa_blocks.index(blk)
+                a = f"{pre}.attention"
+                kvw = dsa_q + 2 * head_dim
+                wqkv = em.fp8_weight(f"w.{tag}.qkv", [kvw, dim], [f"{a}.wq", f"{a}.wk", f"{a}.wv"])
+                wo = em.fp8_weight(f"w.{tag}.wo", [dim, dsa_q], [f"{a}.wo"])
+                xin = quantise(f"{tag}.quant_in", "x_mix", "x_q", dim)
+                gemm(f"{tag}.qkv", buf(xin), wqkv, "dsa_qkv", kvw, dim)
+                kv_off = di * max_context * head_dim * 2
+                em.call(f"{tag}.kv_append", "dsa_append", [buf("dsa_qkv", dsa_q * 2), buf("st.dsa_k", kv_off), buf("st.dsa_v", kv_off), buf("position"), u32(head_dim), u32(max_context), u32(1 if fp8_kv else 0), u32(kvw), cu])
+                if use_index:
+                    # The indexer ranks every cached token for this one; its key and head
+                    # weights come from the unquantised input, its query from a LayerNorm of it.
+                    i = f"{a}.indexer"
+                    wiq = em.fp8_weight(f"w.{tag}.iq", [iheads * ihd, dim], [f"{i}.wq_b"])
+                    wikw = em.weight(f"w.{tag}.ikw", "bf16", [ihd + iheads, dim], [f"{i}.wk.weight", f"{i}.weights_proj.weight"])
+                    wiknorm = em.weight(f"w.{tag}.iknorm", "bf16", [2 * ihd], [f"{i}.k_norm.weight", f"{i}.k_norm.bias"])
+                    wiqnorm = em.weight(f"w.{tag}.iqnorm", "bf16", [2 * dim], [f"{i}.q_input_norm.weight", f"{i}.q_input_norm.bias"])
+                    i_off = di * max_context * ihd * 2
+                    gemm(f"{tag}.idx_kw", buf("x_mix"), wikw, "idx_kw", ihd + iheads, dim)
+                    em.call(f"{tag}.idx_append", "idx_append", [buf("idx_kw"), buf(wiknorm), buf("st.dsa_i", i_off), buf("position"), u32(ihd), u32(max_context), u32(ihd + iheads), f32(ieps), cu])
+                    em.call(f"{tag}.idx_norm", "layernorm", [buf("x_mix"), buf(wiqnorm), buf("idx_x"), {"constant": "DIM"}, f32(ieps)])
+                    iq_in = quantise(f"{tag}.idx_quant", "idx_x", "idx_xq", dim)
+                    gemm(f"{tag}.idx_q", buf(iq_in), wiq, "idx_q", iheads * ihd, dim)
+                    em.call(
+                        f"{tag}.idx_score",
+                        "idx_score",
+                        [buf("idx_q"), buf("idx_kw"), buf("st.dsa_i", i_off), buf("position"), buf("idx_score"), u32(iheads), u32(ihd), u32(topk), u32(max_context), u32(ihd + iheads), cu],
+                    )
+                    em.call(f"{tag}.idx_select", "idx_select", [buf("idx_score"), buf("position"), buf("dsa_sel"), u32(topk), u32(max_context), cu])
+                em.call(
+                    f"{tag}.attend",
+                    "dsa_attend",
+                    [buf("dsa_qkv"), buf("st.dsa_k", kv_off), buf("st.dsa_v", kv_off), buf("position"), buf("dsa_o"), u32(head_dim), u32(max_context), u32(kvw), cu, buf("dsa_sel"), u32(topk)],
+                )
+                oq = quantise(f"{tag}.quant_o", "dsa_o", "dsa_oq", dsa_q)
+                gemm(f"{tag}.wo", buf(oq), wo, "mix_out", dim, dsa_q)
+            write(f"{tag}.write_mix", conn, "mix_out")
 
-        if blk["ffn"] == "none":
-            continue
-        fpre = f"layers.{blk['ffn_idx']}"
-        fconn = logits3(f"w.{tag}.flog", f"{fpre}.ffn_connection")
-        fnorm = em.weight(f"w.{tag}.fnorm", "bf16", [dim], [f"{fpre}.ffn_norm.weight"])
-        read(f"{tag}.read_ffn", buf(fconn), fnorm, "x_ffn")
-        if blk["ffn"] == "dense":
-            w1 = em.fp8_weight(f"w.{tag}.w1", [dense_hidden, dim], [f"{fpre}.ffn.ffn.w1"])
-            w2 = em.fp8_weight(f"w.{tag}.w2", [dim, dense_hidden], [f"{fpre}.ffn.ffn.w2"])
-            xin = quantise(f"{tag}.ffn_quant_in", "x_ffn", "x_q", dim)
-            gemm(f"{tag}.ffn_w1", buf(xin), w1, "ffn_h", dense_hidden, dim)
-            hq = quantise(f"{tag}.ffn_act", "ffn_h", "ffn_hq", dense_hidden, act=True)
-            gemm(f"{tag}.ffn_w2", buf(hq), w2, "ffn_out", dim, dense_hidden)
-            write(f"{tag}.write_ffn", fconn, "ffn_out")
-        else:
-            w1 = em.fp8_weight(f"w.{tag}.sw1", [shared_hidden, dim], [f"{fpre}.shared_experts.w1"])
-            w2 = em.fp8_weight(f"w.{tag}.sw2", [dim, shared_hidden], [f"{fpre}.shared_experts.w2"])
-            rnorm = em.weight(f"w.{tag}.rnorm", "bf16", [latent], [f"{fpre}.routed_expert_norm.weight"])
-            up = em.weight(f"w.{tag}.up", "bf16", [dim, latent], [f"{fpre}.routed_expert_up_proj.weight"])
-            xin = quantise(f"{tag}.shared_quant_in", "x_ffn", "x_q", dim)
-            gemm(f"{tag}.shared_w1", buf(xin), w1, "ffn_h", shared_hidden, dim)
-            hq = quantise(f"{tag}.shared_act", "ffn_h", "ffn_hq", shared_hidden, act=True)
-            gemm(f"{tag}.shared_w2", buf(hq), w2, "ffn_out", dim, shared_hidden)
-            em.call(f"{tag}.wait_cpu", "moe_wait", [buf("mb.done")])
-            em.call(f"{tag}.routed_norm", "rms_f32", [buf("mb.y"), buf(rnorm), buf("routed_n"), u32(latent), f32(eps)])
-            gemm(f"{tag}.up_proj", buf("routed_n"), up, "routed_up", dim, latent)
-            write(f"{tag}.write_ffn", fconn, "routed_up", "ffn_out")
+            if blk["ffn"] == "none":
+                continue
+            fpre = f"layers.{blk['ffn_idx']}"
+            fconn = logits3(f"w.{tag}.flog", f"{fpre}.ffn_connection")
+            fnorm = em.weight(f"w.{tag}.fnorm", "bf16", [dim], [f"{fpre}.ffn_norm.weight"])
+            read(f"{tag}.read_ffn", buf(fconn), fnorm, "x_ffn")
+            if blk["ffn"] == "dense":
+                w1 = em.fp8_weight(f"w.{tag}.w1", [dense_hidden, dim], [f"{fpre}.ffn.ffn.w1"])
+                w2 = em.fp8_weight(f"w.{tag}.w2", [dim, dense_hidden], [f"{fpre}.ffn.ffn.w2"])
+                xin = quantise(f"{tag}.ffn_quant_in", "x_ffn", "x_q", dim)
+                gemm(f"{tag}.ffn_w1", buf(xin), w1, "ffn_h", dense_hidden, dim)
+                hq = quantise(f"{tag}.ffn_act", "ffn_h", "ffn_hq", dense_hidden, act=True)
+                gemm(f"{tag}.ffn_w2", buf(hq), w2, "ffn_out", dim, dense_hidden)
+                write(f"{tag}.write_ffn", fconn, "ffn_out")
+            else:
+                w1 = em.fp8_weight(f"w.{tag}.sw1", [shared_hidden, dim], [f"{fpre}.shared_experts.w1"])
+                w2 = em.fp8_weight(f"w.{tag}.sw2", [dim, shared_hidden], [f"{fpre}.shared_experts.w2"])
+                rnorm = em.weight(f"w.{tag}.rnorm", "bf16", [latent], [f"{fpre}.routed_expert_norm.weight"])
+                up = em.weight(f"w.{tag}.up", "bf16", [dim, latent], [f"{fpre}.routed_expert_up_proj.weight"])
+                xin = quantise(f"{tag}.shared_quant_in", "x_ffn", "x_q", dim)
+                gemm(f"{tag}.shared_w1", buf(xin), w1, "ffn_h", shared_hidden, dim)
+                hq = quantise(f"{tag}.shared_act", "ffn_h", "ffn_hq", shared_hidden, act=True)
+                gemm(f"{tag}.shared_w2", buf(hq), w2, "ffn_out", dim, shared_hidden)
+                if gpu_experts:
+                    em.call(f"{tag}.routed_norm", "rms_f32_v", [buf("routed_y"), buf(rnorm), buf("routed_n"), u32(latent), f32(eps)])
+                else:
+                    em.call(f"{tag}.wait_cpu", "moe_wait", [buf("mb.done")])
+                    em.call(f"{tag}.routed_norm", "rms_f32", [buf("mb.y"), buf(rnorm), buf("routed_n"), u32(latent), f32(eps)])
+                gemm(f"{tag}.up_proj", buf("routed_n"), up, "routed_up", dim, latent)
+                write(f"{tag}.write_ffn", fconn, "routed_up", "ffn_out")
 
-    wread = em.weight("w.readout", "bf16", [nres], ["wide_residual_readout.read_logit"])
-    wnorm = em.weight("w.norm", "bf16", [dim], ["norm.weight"])
-    whead = em.weight("w.head", "bf16", [vocab, dim], ["output.weight"])
-    read("readout", buf(wread), wnorm, "hidden")
-    em.call("lm_head", "gemm_f32", [buf("hidden"), buf(whead), buf("logits"), {"var": "tokens"}, {"constant": "VOCAB"}, {"constant": "DIM"}])
+        wread = em.weight("w.readout", "bf16", [nres], ["wide_residual_readout.read_logit"])
+        wnorm = em.weight("w.norm", "bf16", [dim], ["norm.weight"])
+        whead = em.weight("w.head", "bf16", [vocab, dim], ["output.weight"])
+        read("readout", buf(wread), wnorm, "hidden")
+        # Only the last real token's logits are wanted.
+        em.call("last", "gather_last", [buf("hidden"), buf("hidden_last"), {"constant": "DIM"}, cu])
+        em.call("lm_head", "gemm_f32", [buf("hidden_last"), buf(whead), buf("logits"), u32(1), {"constant": "VOCAB"}, {"constant": "DIM"}])
+        return em.calls
+
+    decode_calls = emit_program(gpu_experts=False)
+    prefill_calls = emit_program(gpu_experts=True) if gpu_prefill else None
 
     if em.derive_calls:
         mb.add_program("derive", {"derive": True, "calls": em.derive_calls})
+    init_calls: list[dict[str, Any]] = []
     if gdp_blocks:
-        mb.add_program(
-            "init",
-            {
-                "init": True,
-                "calls": [
-                    {"label": "zero_conv", "op": "zero_bf16", "args": [buf("st.gdp_conv"), u32(len(gdp_blocks) * 3 * cdim // 2)]},
-                    {"label": "zero_h", "op": "zero_f32", "args": [buf("st.gdp_h"), u32(len(gdp_blocks) * vh * vd * kd)]},
-                ],
-            },
-        )
-    decode: dict[str, Any] = {"step": {"max_seqs": 1, "tokens_per_seq": 1}, "graph": True, "calls": em.calls}
+        init_calls += [
+            {"label": "zero_conv", "op": "zero_bf16", "args": [buf("st.gdp_conv"), u32(len(gdp_blocks) * 3 * cdim // 2)]},
+            {"label": "zero_h", "op": "zero_f32", "args": [buf("st.gdp_h"), u32(len(gdp_blocks) * vh * vd * kd)]},
+        ]
+    if gpu_prefill and moe_blocks:
+        init_calls.append({"label": "expert_rank", "op": "lex_lut", "args": [buf("exp.rank"), u32(n_exp)]})
+    if init_calls:
+        mb.add_program("init", {"init": True, "calls": init_calls})
+    decode: dict[str, Any] = {"step": {"max_seqs": 1, "tokens_per_seq": 1}, "graph": True, "calls": decode_calls}
     if moe_blocks:
         decode["active_workers"] = ["moe_worker"]
     mb.add_program("decode", decode)
-    # `kern-edge serve` only feeds prompts through a variable-length program. Until
-    # there is a real multi-token prefill, expose the same single-token graph under
-    # that role: with `tokens.max == 1` the server walks the prompt one token at a time.
-    mb.add_program("prefill", {**decode, "step": {"max_seqs": 1, "tokens_per_seq": "var"}})
+    if prefill_calls is not None:
+        mb.add_program("prefill", {"step": {"max_seqs": 1, "tokens_per_seq": "var"}, "graph": True, "calls": prefill_calls})
+    else:
+        # `kern-edge serve` only feeds prompts through a variable-length program. Without
+        # chunked prefill, expose the single-token graph under that role: with
+        # `tokens.max == 1` the server walks the prompt one token at a time.
+        mb.add_program("prefill", {**decode, "step": {"max_seqs": 1, "tokens_per_seq": "var"}})
     doc = mb.build()
     # Workspaces that a profile's options leave unreferenced must not be declared.
     used = {a["buf"] for prog in doc["programs"].values() for c in prog["calls"] for a in c["args"] if "buf" in a}

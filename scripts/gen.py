@@ -1465,7 +1465,9 @@ def main(argv: list[str] | None = None) -> None:
             params_path = ROOT / "checkpoint-meta" / "params.json"
         num_blocks = args.num_layers if args.num_layers is not None else profile_cfg.get("num_blocks")
         manifest = build_manifest(
-            ManifestBuilder(f"{model_cfg['model']['name']}-{args.profile}"),
+            # Full-depth profiles share one manifest model name, and with it one `.kew`
+            # weight cache; reduced-depth bring-up profiles keep a suffix.
+            ManifestBuilder(model_cfg["model"]["name"] + (f"-{args.profile}" if num_blocks else "")),
             params=json.loads(params_path.read_text(encoding="utf-8")),
             tensors=read_headers(checkpoint),
             build_index=build_index,
@@ -1474,6 +1476,9 @@ def main(argv: list[str] | None = None) -> None:
             act_quant=bool(profile_cfg.get("act_quant", True)),
             fp8_kv=bool(profile_cfg.get("fp8_kv", True)),
             fp8_weights=bool(profile_cfg.get("fp8_weights", True)),
+            pin_experts=str(profile_cfg.get("topology", "cpu_all")) == "uva",
+            max_tokens=int(profile_cfg.get("max_tokens", 1)),
+            dsa_topk=int(profile_cfg["dsa_topk"]) if "dsa_topk" in profile_cfg else None,
         )
     else:
         manifest = generate_starter_manifest(

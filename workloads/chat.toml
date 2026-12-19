@@ -1,0 +1,43 @@
+# Primary `kern-edge bench` workload: single-sequence decode, the only step
+# program this package ships so far (prompts are stepped through `decode`).
+# Weights sum to 10.0; contexts are non-decreasing.
+
+[[scenarios]]
+name = "decode_ctx64"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 64
+weight = 3.0
+warmup = 8
+iters = 64
+
+[[scenarios]]
+name = "decode_ctx512"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 512
+weight = 4.0
+warmup = 8
+iters = 64
+
+[[scenarios]]
+name = "decode_ctx1k"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 1024
+weight = 2.0
+warmup = 8
+iters = 64
+
+[[scenarios]]
+name = "decode_ctx2k"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 2040
+weight = 1.0
+warmup = 8
+iters = 64

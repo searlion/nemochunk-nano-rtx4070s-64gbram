@@ -1,0 +1,21 @@
+# Fast guard workload for bring-up slices and quick A/B checks.
+
+[[scenarios]]
+name = "guard_decode_short"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 16
+weight = 5.0
+warmup = 4
+iters = 32
+
+[[scenarios]]
+name = "guard_decode_mid"
+phase = "decode"
+rows = 1
+seqs = 1
+context = 256
+weight = 5.0
+warmup = 4
+iters = 32

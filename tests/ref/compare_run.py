@@ -43,6 +43,8 @@ def main() -> int:
     ap.add_argument("--no-act-quant", dest="act_quant", action="store_false")
     ap.add_argument("--no-fp8-weights", dest="fp8_weights", action="store_false")
     ap.add_argument("--no-fp8-kv", dest="fp8_kv", action="store_false")
+    ap.add_argument("--dsa-topk", type=int, default=None, help="the profile's dsa_topk override, if any")
+    ap.add_argument("--max-tokens", type=int, default=1, help="the profile's prefill chunk size")
     ap.add_argument("--max-kl", type=float, default=0.05, help="fail above this KL(oracle || run), nats")
     ap.add_argument("--min-argmax-agree", type=float, default=0.9, help="fail below this share of equal top tokens")
     ap.add_argument("--out", type=Path, default=None)
@@ -67,6 +69,9 @@ def main() -> int:
         row: dict = {"pos": pos, "tag": tag}
         if got_streams is not None:
             want = dump[last_block].astype(np.float64)
+            if tag == "prefill":
+                # A chunked prefill dumps the whole last chunk: take its last real token.
+                got_streams = got_streams.reshape(-1, *want.shape)[pos % args.max_tokens]
             diff = got_streams.reshape(want.shape) - want
             row["streams_rel_rms"] = float(np.sqrt((diff**2).mean() / (want**2).mean()))
         if got_logits is not None:

@@ -163,6 +163,11 @@ int main(int argc, char** argv) {
     ctx.parallel_for = pool_run;
     ctx.parallel_steal = pool_run;
 
+    // BENCH_TOPK / BENCH_POOL (environment): experts per call and how many distinct
+    // experts to draw from. A pool equal to top_k keeps the weights cache-resident.
+    const uint32_t top_k = getenv("BENCH_TOPK") != NULL ? (uint32_t)atoi(getenv("BENCH_TOPK")) : TOP_K;
+    const uint32_t pool = getenv("BENCH_POOL") != NULL ? (uint32_t)atoi(getenv("BENCH_POOL")) : NUM_EXPERTS;
+    a.top_k = top_k;
     uint64_t rng = 0x9E3779B97F4A7C15ull;
     double* times = malloc(sizeof(double) * calls);
     double checksum = 0.0;
@@ -171,9 +176,9 @@ int main(int argc, char** argv) {
             rng = rng * 6364136223846793005ull + 1442695040888963407ull;
             x[i] = (float)((int32_t)(rng >> 40) % 2000) * 1e-3f;
         }
-        for (uint32_t i = 0; i < TOP_K;) {
+        for (uint32_t i = 0; i < top_k;) {
             rng = rng * 6364136223846793005ull + 1442695040888963407ull;
-            int32_t e = (int32_t)((rng >> 33) % NUM_EXPERTS);
+            int32_t e = (int32_t)((rng >> 33) % pool);
             int dup = 0;
             for (uint32_t j = 0; j < i; ++j) {
                 dup |= ids[j] == e;

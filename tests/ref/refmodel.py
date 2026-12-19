@@ -158,6 +158,9 @@ class Model:
         self.nh = gdp["num_householder"]
         self.conv_k = gdp["conv_kernel_size"]
         self.heads, self.head_dim = p["n_heads"], p["head_dim"]
+        dsa = p["dsa"]
+        self.dsa_topk = getattr(args, "dsa_topk", None) or dsa["topk"]
+        self.iheads, self.ihd, self.ieps = dsa["n_heads"], dsa["head_dim"], dsa["norm_eps"]
         self.lut = nibble_lut(not args.high_nibble_first)
         # Blocks: one mixer plus at most one FFN.
         self.blocks: list[dict] = []
@@ -237,6 +240,34 @@ class Model:
         o = r16(o * (1.0 / np.sqrt(var + self.eps)).astype(F32) * c.f32(pre + "o_norm.weight").reshape(self.vh, self.vd))
         return r16(c.f32(pre + "wo.weight") @ o.reshape(-1))
 
+    def layernorm(self, x: np.ndarray, prefix: str) -> np.ndarray:
+        v = np.asarray(x, dtype=np.float64)
+        mean = v.mean()
+        var = ((v - mean) ** 2).mean()
+        return r16(((v - mean) / np.sqrt(var + self.ieps) * self.c.f32(prefix + ".weight") + self.c.f32(prefix + ".bias")).astype(F32))
+
+    def index_select(self, pre: str, st: dict, x: np.ndarray) -> np.ndarray | None:
+        """Rows the sparse attention attends, or None for all of them.
+
+        Every token stores an index key (LayerNorm of wk x, as an FP8 row). Past
+        `topk` cached tokens, the current token scores every key with
+        sum_h w_h / sqrt(heads * dim) * relu(fp8(q_h) . key) and keeps the best `topk`
+        (earliest rows first among equal scores).
+        """
+        c = self.c
+        st.setdefault("ik", []).append(kv_quant(self.layernorm(r16(c.f32(pre + "wk.weight") @ x), pre + "k_norm")))
+        n = len(st["ik"])
+        if n <= self.dsa_topk:
+            return None
+        weights = r16(c.f32(pre + "weights_proj.weight") @ x).astype(np.float64) * (self.iheads * self.ihd) ** -0.5
+        q_in = self.aq(self.layernorm(x, pre + "q_input_norm"))
+        q = kv_quant(r16(c.fp8_weight(pre + "wq_b", self.args.fp8_weights) @ q_in).reshape(self.iheads, self.ihd))
+        dots = np.maximum(q.astype(np.float64) @ np.stack(st["ik"]).T.astype(np.float64), 0.0)  # [heads, n]
+        score = (weights[:, None] * dots).sum(axis=0).astype(F32)
+        st["last_score"] = score
+        best = np.lexsort((np.arange(n), -score))[: self.dsa_topk]
+        return np.sort(best)
+
     def dsa(self, bi: int, x: np.ndarray) -> np.ndarray:
         c, pre, st = self.c, f"layers.{self.blocks[bi]['mix_idx']}.attention.", self.state[bi]
         fp8 = self.args.fp8_weights
@@ -249,8 +280,10 @@ class Model:
         st.setdefault("k", []).append(k)
         st.setdefault("v", []).append(v)
         keys, vals = np.stack(st["k"]), np.stack(st["v"])  # [T, 256]
-        if len(st["k"]) > self.c.params["dsa"]["topk"]:
-            raise SystemExit("context beyond dsa.topk needs the indexer, which this oracle omits")
+        sel = self.index_select(pre + "indexer.", st, x)
+        st["last_sel"] = sel
+        if sel is not None:
+            keys, vals = keys[sel], vals[sel]
         scores = (q @ keys.T).astype(np.float64) * self.head_dim**-0.5  # [heads, T]
         scores -= scores.max(axis=-1, keepdims=True)
         prob = np.exp(scores)
@@ -340,6 +373,7 @@ def main() -> int:
     ap.add_argument("--no-act-quant", dest="act_quant", action="store_false")
     ap.add_argument("--no-fp8-weights", dest="fp8_weights", action="store_false")
     ap.add_argument("--no-fp8-kv", dest="fp8_kv", action="store_false")
+    ap.add_argument("--dsa-topk", type=int, default=None, help="override dsa.topk (exercise the indexer on short contexts)")
     ap.add_argument("--high-nibble-first", action="store_true", help="probe: other MXFP4 nibble order")
     ap.add_argument("--conv-reversed", action="store_true", help="probe: other conv tap order")
     ap.add_argument("--out", default=None, help="write a JSON summary here")

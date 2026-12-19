@@ -1,21 +1,43 @@
-# Fast guard workload for bring-up slices and quick A/B checks.
+# Generated deterministically by `scripts/gen.py --write-workloads`.
+# Strictly non-speculative guard workload (`serve_max_context=32768`, `max_seqs=1`).
+# Ordered by monotonically non-decreasing total KV (`context * seqs`) for stable elastic VMM benching.
+
+[[scenarios]]
+name = "guard_prefill_256"
+phase = "prefill"
+rows = 256
+seqs = 1
+context = 256
+weight = 1
+warmup = 1
+iters = 4
 
 [[scenarios]]
 name = "guard_decode_short"
 phase = "decode"
 rows = 1
 seqs = 1
-context = 16
-weight = 5.0
-warmup = 4
-iters = 32
+context = 1024
+weight = 2
+warmup = 2
+iters = 10
 
 [[scenarios]]
-name = "guard_decode_mid"
+name = "guard_prefill_chunk"
+phase = "prefill"
+rows = 4096
+seqs = 1
+context = 4096
+weight = 1
+warmup = 1
+iters = 2
+
+[[scenarios]]
+name = "guard_decode_ctx32k"
 phase = "decode"
 rows = 1
 seqs = 1
-context = 256
-weight = 5.0
-warmup = 4
-iters = 32
+context = 32768
+weight = 2
+warmup = 2
+iters = 10

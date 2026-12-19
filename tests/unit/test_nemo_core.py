@@ -114,115 +114,210 @@ def test_fp8_round(d: Dev, rng: np.random.Generator) -> None:
     close_bf16("fp8_round_w", d.get(pw, rows * cols, BF16), want, min_exact=1.0, max_steps=0.0)
 
 
+def cu(d: Dev, n: int) -> ctypes.c_void_p:
+    """`cu_seqlens` of a chunk with `n` real tokens."""
+    return d.put(np.array([0, n], np.int32), np.int32)
+
+
 def test_wide(d: Dev, rng: np.random.Generator) -> None:
-    dim, nres, vocab, eps = 3072, 3, 7, 1e-5
+    dim, nres, vocab, eps, tokens, real = 3072, 3, 7, 1e-5, 4, 3
     embed = bf(rng, vocab, dim)
-    tok = np.array([5], dtype=np.int64)
-    pstreams = d.zeros(nres * dim * 2)
-    d.run("nemo_embed_wide", dim // 256, 256, [d.put(tok, np.int64), d.put(np.zeros(1, np.int32), np.int32), d.put(embed, BF16), pstreams, u32(dim), u32(nres), u32(0), u32(1)])
-    close_bf16("embed_wide", d.get(pstreams, nres * dim, BF16), np.tile(embed[5], (nres, 1)), min_exact=1.0, max_steps=0.0)
+    tok = np.array([5, 2, 6, 1_000_000], dtype=np.int64)  # the padding row's id is never read
+    pstreams = d.zeros(tokens * nres * dim * 2)
+    d.run("nemo_embed_wide", tokens * dim // 256, 256, [d.put(tok, np.int64), cu(d, real), d.put(embed, BF16), pstreams, u32(dim), u32(nres), u32(tokens), u32(0), u32(1)])
+    want = np.stack([np.tile(embed[i], (nres, 1)) for i in (5, 2, 6, 0)])
+    close_bf16("embed_wide", d.get(pstreams, tokens * nres * dim, BF16), want, min_exact=1.0, max_steps=0.0)
 
-    streams = bf(rng, nres, dim, scale=2.0)
+    streams = bf(rng, tokens, nres, dim, scale=2.0)
     logit, weight = bf(rng, nres), bf(rng, dim)
-    pout = d.zeros(dim * 2)
-    d.run("nemo_wide_read", 1, 512, [d.put(streams, BF16), d.put(logit, BF16), d.put(weight, BF16), pout, u32(dim), u32(nres), f32(eps)])
+    pout = d.zeros(tokens * dim * 2)
+    d.run("nemo_wide_read", tokens, 512, [d.put(streams, BF16), d.put(logit, BF16), d.put(weight, BF16), pout, u32(dim), u32(nres), f32(eps)])
     factor = r16(sigmoid(logit).astype(F32))
-    close_bf16("wide_read", d.get(pout, dim, BF16), rms(factor @ streams, weight, eps))
+    close_bf16("wide_read", d.get(pout, tokens * dim, BF16), np.stack([rms(factor @ streams[t], weight, eps) for t in range(tokens)]))
 
-    update, update2 = bf(rng, dim), bf(rng, dim)
+    update, update2 = bf(rng, tokens, dim), bf(rng, tokens, dim)
     wlog, rlog = bf(rng, nres), bf(rng, nres)
     wr = (2.0 * sigmoid(wlog)).astype(F32)
     ret = (1.0 - 0.1 * sigmoid(-rlog)).astype(F32)
     for has2 in (0, 1):
         ps = d.put(streams, BF16)
-        d.run("nemo_wide_write", dim // 256, 256, [ps, d.put(update, BF16), d.put(update2, BF16), d.put(wlog, BF16), d.put(rlog, BF16), u32(dim), u32(nres), f32(0.1), u32(has2)])
+        d.run("nemo_wide_write", tokens * dim // 256, 256, [ps, d.put(update, BF16), d.put(update2, BF16), d.put(wlog, BF16), d.put(rlog, BF16), u32(dim), u32(nres), f32(0.1), u32(has2), u32(tokens)])
         u = update.astype(F32) + (update2 if has2 else 0)
-        close_bf16(f"wide_write(update2={has2})", d.get(ps, nres * dim, BF16), r16(streams * ret[:, None] + u[None, :] * wr[:, None]))
+        close_bf16(f"wide_write(update2={has2})", d.get(ps, tokens * nres * dim, BF16), r16(streams * ret[None, :, None] + u[:, None, :] * wr[None, :, None]))
+
+    x = bf(rng, tokens, dim)
+    pout = d.zeros(dim * 2)
+    d.run("nemo_gather_last", dim // 256, 256, [d.put(x, BF16), pout, u32(dim), cu(d, real)])
+    close_bf16("gather_last", d.get(pout, dim, BF16), x[real - 1], min_exact=1.0, max_steps=0.0)
 
 
 def test_act_quant(d: Dev, rng: np.random.Generator) -> None:
-    n, clamp = 4096, 16.0
-    x = bf(rng, n, scale=6.0)
-    x[64:96] = 0.0  # an all-zero block
-    x[200] = 900.0  # saturates the block's scale
+    tokens, n, clamp = 3, 4096, 16.0
+    x = bf(rng, tokens, n, scale=6.0)
+    x[0, 64:96] = 0.0  # an all-zero block
+    x[1, 200] = 900.0  # saturates the block's scale
     act = r16(np.square(np.maximum(F32(clamp) * np.tanh(x / F32(clamp)), 0.0)).astype(F32))
     wants = {1: act, 2: act_quant(x), 3: act_quant(act)}
     for mode, want in wants.items():
-        pout = d.zeros(n * 2)
-        d.run("nemo_act_quant", 1, 128, [d.put(x, BF16), pout, u32(n), f32(clamp), u32(mode)])
-        close_bf16(f"act_quant(mode={mode})", d.get(pout, n, BF16), want, min_exact=0.99)
+        pout = d.zeros(tokens * n * 2)
+        d.run("nemo_act_quant", -(-tokens * n // 32 // 128), 128, [d.put(x, BF16), pout, u32(n), f32(clamp), u32(mode), u32(tokens)])
+        close_bf16(f"act_quant(mode={mode})", d.get(pout, tokens * n, BF16), want, min_exact=0.99)
 
 
 def test_gdp(d: Dev, rng: np.random.Generator) -> None:
+    """Chunks of 1, 3 and 5 tokens (the last with one padding row) against a token-by-token reference."""
     heads, kd, vd, nh, eps = 24, 128, 64, 3, 1e-5
-    q_dim, k_dim, v_dim = heads * kd, heads * nh * kd, heads * nh * vd
+    q_dim, k_dim, v_dim, gate_dim = heads * kd, heads * nh * kd, heads * nh * vd, heads * vd
     cdim = q_dim + k_dim + v_dim
+    stride = cdim + gate_dim
     conv_w = bf(rng, cdim, 4, scale=0.5)
     state = np.zeros((3, cdim), dtype=F32)
     pstate, pw = d.put(state, BF16), d.put(conv_w, BF16)
     a_log, dt_bias = bf(rng, heads, scale=0.5), bf(rng, heads)
-    onorm = bf(rng, heads * vd)
+    onorm = bf(rng, gate_dim)
     h = np.zeros((heads, vd, kd), dtype=np.float64)
     ph = d.zeros(heads * vd * kd * 4)
-    for step in range(3):
-        mixed = bf(rng, cdim)
-        pconv = d.zeros(cdim * 2)
-        d.run("nemo_gdp_conv", -(-cdim // 256), 256, [d.put(mixed, BF16), pstate, pw, pconv, u32(cdim)])
-        window = np.concatenate([state, mixed[None]], axis=0)
-        conv = r16(silu(np.einsum("dk,kd->d", conv_w, window)))
-        state = window[1:]
-        close_bf16(f"gdp_conv step {step}", d.get(pconv, cdim, BF16), conv)
-        close_bf16(f"gdp_conv state {step}", d.get(pstate, 3 * cdim, BF16), state, min_exact=1.0, max_steps=0.0)
+    for tokens, real in ((1, 1), (3, 3), (5, 4)):
+        mixed = bf(rng, tokens, stride)  # [q | k | v | gate] rows, as the projection writes them
+        db = bf(rng, tokens, heads * (1 + nh))
+        pmixed, pcu = d.put(mixed, BF16), cu(d, real)
+        pconv, pout = d.zeros(tokens * cdim * 2), d.zeros(tokens * gate_dim * 2)
+        d.run("nemo_gdp_conv", -(-cdim // 256), 256, [pmixed, pstate, pw, pconv, u32(cdim), u32(stride), pcu])
+        pgate = ctypes.c_void_p(pmixed.value + cdim * 2)
+        d.run("nemo_gdp_recur", heads, vd * 8, [pconv, d.put(db, BF16), d.put(a_log, BF16), d.put(dt_bias, BF16), ph, pgate, d.put(onorm, BF16), pout, u32(heads), u32(kd), u32(vd), u32(nh), f32(eps), u32(stride), pcu])
+        convs, outs = [], []
+        for t in range(real):
+            window = np.concatenate([state, mixed[t, :cdim][None]], axis=0)
+            conv = r16(silu(np.einsum("dk,kd->d", conv_w, window)))
+            state = window[1:]
+            convs.append(conv)
+            q = conv[:q_dim].reshape(heads, kd).astype(np.float64)
+            k = conv[q_dim : q_dim + k_dim].reshape(heads, nh, kd).astype(np.float64)
+            v = conv[q_dim + k_dim :].reshape(heads, nh, vd).astype(np.float64)
+            beta = sigmoid(db[t, heads:]).reshape(heads, nh)
+            xg = db[t, :heads].astype(np.float64) + dt_bias
+            g = -np.exp(a_log.astype(np.float64)) * np.log1p(np.exp(xg))
+            for j in range(nh):
+                kj = k[:, j] / np.sqrt((k[:, j] ** 2).sum(-1, keepdims=True) + 1e-6)
+                if j == 0:
+                    h = h * np.exp(g)[:, None, None]
+                vv = (v[:, j] - np.einsum("hvk,hk->hv", h, kj)) * beta[:, j : j + 1]
+                h = h + vv[:, :, None] * kj[:, None, :]
+            qn = q / np.sqrt((q**2).sum(-1, keepdims=True) + 1e-6) * kd**-0.5
+            o = r16(np.einsum("hvk,hk->hv", h, qn).astype(F32))
+            o = r16(o * silu(mixed[t, cdim:].reshape(heads, vd)))
+            var = np.mean(o.astype(np.float64) ** 2, axis=-1, keepdims=True)
+            outs.append(r16(o * (1.0 / np.sqrt(var + eps)).astype(F32) * onorm.reshape(heads, vd)))
+        tag = f"chunk of {real}"
+        close_bf16(f"gdp_conv {tag}", d.get(pconv, tokens * cdim, BF16)[: real * cdim], np.stack(convs))
+        close_bf16(f"gdp_conv state {tag}", d.get(pstate, 3 * cdim, BF16), state, min_exact=1.0, max_steps=0.0)
+        close_bf16(f"gdp_recur {tag}", d.get(pout, tokens * gate_dim, BF16)[: real * gate_dim], np.stack(outs), min_exact=0.9, max_steps=4.0)
+        close_f32(f"gdp_recur state {tag}", d.get(ph, heads * vd * kd, F32), h, tol=1e-4)
 
-        db = bf(rng, heads * (1 + nh))
-        gate = bf(rng, heads * vd)
-        pout = d.zeros(heads * vd * 2)
-        d.run("nemo_gdp_recur", heads, vd, [d.put(conv, BF16), d.put(db, BF16), d.put(a_log, BF16), d.put(dt_bias, BF16), ph, d.put(gate, BF16), d.put(onorm, BF16), pout, u32(heads), u32(kd), u32(vd), u32(nh), f32(eps)])
-        q = conv[:q_dim].reshape(heads, kd).astype(np.float64)
-        k = conv[q_dim : q_dim + k_dim].reshape(heads, nh, kd).astype(np.float64)
-        v = conv[q_dim + k_dim :].reshape(heads, nh, vd).astype(np.float64)
-        beta = sigmoid(db[heads:]).reshape(heads, nh)
-        xg = db[:heads].astype(np.float64) + dt_bias
-        g = -np.exp(a_log.astype(np.float64)) * np.log1p(np.exp(xg))
-        for j in range(nh):
-            kj = k[:, j] / np.sqrt((k[:, j] ** 2).sum(-1, keepdims=True) + 1e-6)
-            if j == 0:
-                h = h * np.exp(g)[:, None, None]
-            vv = (v[:, j] - np.einsum("hvk,hk->hv", h, kj)) * beta[:, j : j + 1]
-            h = h + vv[:, :, None] * kj[:, None, :]
-        qn = q / np.sqrt((q**2).sum(-1, keepdims=True) + 1e-6) * kd**-0.5
-        o = r16(np.einsum("hvk,hk->hv", h, qn).astype(F32))
-        o = r16(o * silu(gate.reshape(heads, vd)))
-        var = np.mean(o.astype(np.float64) ** 2, axis=-1, keepdims=True)
-        o = r16(o * (1.0 / np.sqrt(var + eps)).astype(F32) * onorm.reshape(heads, vd))
-        close_bf16(f"gdp_recur step {step}", d.get(pout, heads * vd, BF16), o, min_exact=0.9, max_steps=4.0)
-        close_f32(f"gdp_recur state {step}", d.get(ph, heads * vd * kd, F32), h, tol=1e-4)
+
+def attend(q: np.ndarray, keys: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    scores = (q.astype(np.float64) @ keys.astype(np.float64).T) * q.shape[-1] ** -0.5
+    prob = np.exp(scores - scores.max(-1, keepdims=True))
+    prob /= prob.sum(-1, keepdims=True)
+    return r16((prob @ vals.astype(np.float64)).astype(F32))
 
 
 def test_dsa(d: Dev, rng: np.random.Generator) -> None:
-    heads, hd, max_ctx = 16, 256, 2048
+    """KV append and attention over chunks; every token sees the rows up to its own."""
+    heads, hd, max_ctx, total, chunk = 16, 256, 512, 300, 50
+    stride = heads * hd + 2 * hd
     for fp8 in (1, 0):
         pk, pv = d.zeros(max_ctx * hd * 2), d.zeros(max_ctx * hd * 2)
-        keys: list[np.ndarray] = []
-        vals: list[np.ndarray] = []
-        for pos in range(300):
-            kv = bf(rng, 2 * hd, scale=3.0)
-            ppos = d.put(np.array([pos], np.int32), np.int32)
-            d.run("nemo_dsa_append", 1, 32, [d.put(kv, BF16), pk, pv, ppos, u32(hd), u32(max_ctx), u32(fp8)])
-            keys.append(kv_quant(kv[:hd]) if fp8 else kv[:hd])
-            vals.append(kv_quant(kv[hd:]) if fp8 else kv[hd:])
-            if pos not in (0, 1, 255, 256, 299):
-                d.release(2)  # this step's kv and position buffers
+        psel = d.zeros(chunk * 2048 * 4)
+        keys = np.zeros((total, hd), F32)
+        vals = np.zeros((total, hd), F32)
+        for start in range(0, total, chunk):
+            qkv = bf(rng, chunk, stride, scale=3.0)
+            real = chunk if start else chunk - 3
+            for t in range(chunk):
+                keys[start + t] = kv_quant(qkv[t, heads * hd : heads * hd + hd]) if fp8 else qkv[t, heads * hd : heads * hd + hd]
+                vals[start + t] = kv_quant(qkv[t, heads * hd + hd :]) if fp8 else qkv[t, heads * hd + hd :]
+            pqkv, ppos, pcu = d.put(qkv, BF16), d.put(np.arange(start, start + chunk, dtype=np.int32), np.int32), cu(d, real)
+            pout = d.zeros(chunk * heads * hd * 2)
+            d.run("nemo_dsa_append", chunk, 32, [ctypes.c_void_p(pqkv.value + heads * hd * 2), pk, pv, ppos, u32(hd), u32(max_ctx), u32(fp8), u32(stride), pcu])
+            d.drv.launch(MOD, "nemo_dsa_attend", (heads // 4, chunk, 1), (hd, 1, 1), [pqkv, pk, pv, ppos, pout, u32(hd), u32(max_ctx), u32(stride), pcu, psel, u32(2048)])
+            got = d.get(pout, chunk * heads * hd, BF16).reshape(chunk, heads, hd)
+            if start in (0, 250):
+                for t in (0, 1, real - 1):
+                    n = start + t + 1
+                    close_bf16(f"dsa_attend(fp8_kv={fp8}, pos={n - 1})", got[t], attend(qkv[t, : heads * hd].reshape(heads, hd), keys[:n], vals[:n]), min_exact=0.9, max_steps=4.0)
+            if start == 0:
+                # the three padding rows of the first chunk wrote nothing; the next chunk overwrites 47..49
+                assert not d.get(pk, total * hd, BF16)[real * hd : chunk * hd].any(), "padding rows were appended"
+                keys[real:chunk], vals[real:chunk] = 0.0, 0.0
+            d.release(4)
+        close_bf16(f"dsa_append(fp8_kv={fp8}) keys", d.get(pk, total * hd, BF16), keys, min_exact=1.0, max_steps=0.0)
+
+
+def layernorm(x: np.ndarray, weight: np.ndarray, bias: np.ndarray, eps: float) -> np.ndarray:
+    v = x.astype(np.float64)
+    mean = v.mean(-1, keepdims=True)
+    var = ((v - mean) ** 2).mean(-1, keepdims=True)
+    return r16(((v - mean) / np.sqrt(var + eps) * weight + bias).astype(F32))
+
+
+def test_index(d: Dev, rng: np.random.Generator) -> None:
+    """Sparse-attention index: keys, scores, top-k selection, and attention over the selection."""
+    heads, hd, max_ctx, topk, eps, dim = 4, 128, 512, 24, 1e-6, 3072
+    qheads, qhd = 16, 256
+    x = bf(rng, 3, dim)
+    wb = bf(rng, 2 * dim)
+    pout = d.zeros(3 * dim * 2)
+    d.run("nemo_layernorm", 3, 1024, [d.put(x, BF16), d.put(wb, BF16), pout, u32(dim), f32(eps)])
+    close_bf16("layernorm", d.get(pout, 3 * dim, BF16), layernorm(x, wb[:dim], wb[dim:], eps))
+
+    stride, chunk, total = hd + heads, 40, 120
+    norm_wb = bf(rng, 2 * hd)
+    pic = d.zeros(max_ctx * hd * 2)
+    pk, pv = d.put(bf(rng, max_ctx, qhd, scale=2.0), BF16), d.put(bf(rng, max_ctx, qhd, scale=2.0), BF16)
+    kcache = d.get(pk, max_ctx * qhd, BF16).reshape(max_ctx, qhd)
+    vcache = d.get(pv, max_ctx * qhd, BF16).reshape(max_ctx, qhd)
+    index = np.zeros((total, hd), F32)
+    for start in range(0, total, chunk):
+        kw = bf(rng, chunk, stride, scale=2.0)
+        q = bf(rng, chunk, heads * hd, scale=2.0)
+        if start == 40:
+            q[5] = 0.0  # every score equal: the earliest rows must win
+        pos = np.arange(start, start + chunk, dtype=np.int32)
+        pkw, pq, ppos, pcu = d.put(kw, BF16), d.put(q, BF16), d.put(pos, np.int32), cu(d, chunk)
+        pscore, psel = d.zeros(chunk * max_ctx * 4), d.zeros(chunk * topk * 4)
+        d.run("nemo_idx_append", chunk, hd, [pkw, d.put(norm_wb, BF16), pic, ppos, u32(hd), u32(max_ctx), u32(stride), f32(eps), pcu])
+        index[start : start + chunk] = kv_quant(layernorm(kw[:, :hd], norm_wb[:hd], norm_wb[hd:], eps))
+        d.drv.launch(MOD, "nemo_idx_score", (-(-max_ctx // 256), chunk, 1), (256, 1, 1), [pq, pkw, pic, ppos, pscore, u32(heads), u32(hd), u32(topk), u32(max_ctx), u32(stride), pcu])
+        d.run("nemo_idx_select", chunk, 1024, [pscore, ppos, psel, u32(topk), u32(max_ctx), pcu])
+        qq = bf(rng, chunk, qheads * qhd)
+        pattn = d.zeros(chunk * qheads * qhd * 2)
+        d.drv.launch(MOD, "nemo_dsa_attend", (qheads // 4, chunk, 1), (qhd, 1, 1), [d.put(qq, BF16), pk, pv, ppos, pattn, u32(qhd), u32(max_ctx), u32(qheads * qhd), pcu, psel, u32(topk)])
+        got_score = d.get(pscore, chunk * max_ctx, F32).reshape(chunk, max_ctx)
+        got_sel = d.get(psel, chunk * topk, np.int32).reshape(chunk, topk)
+        got_attn = d.get(pattn, chunk * qheads * qhd, BF16).reshape(chunk, qheads, qhd)
+        worst, checked = 0.0, 0
+        for t in range(chunk):
+            n = start + t + 1
+            if n <= topk:
                 continue
-            q = bf(rng, heads * hd)
-            pout = d.zeros(heads * hd * 2)
-            d.run("nemo_dsa_attend", heads, hd, [d.put(q, BF16), pk, pv, ppos, pout, u32(hd), u32(max_ctx)])
-            kmat, vmat = np.stack(keys).astype(np.float64), np.stack(vals).astype(np.float64)
-            scores = (q.reshape(heads, hd).astype(np.float64) @ kmat.T) * hd**-0.5
-            prob = np.exp(scores - scores.max(-1, keepdims=True))
-            prob /= prob.sum(-1, keepdims=True)
-            close_bf16(f"dsa_attend(fp8_kv={fp8}, pos={pos})", d.get(pout, heads * hd, BF16), r16((prob @ vmat).astype(F32)), min_exact=0.9, max_steps=4.0)
-        close_bf16(f"dsa_append(fp8_kv={fp8}) keys", d.get(pk, 300 * hd, BF16), np.stack(keys), min_exact=1.0, max_steps=0.0)
+            qd = kv_quant(q[t].reshape(heads, hd)).astype(np.float64)
+            w = kw[t, hd:].astype(np.float64) * (heads * hd) ** -0.5
+            want = (w[:, None] * np.maximum(qd @ index[:n].astype(np.float64).T, 0.0)).sum(0)
+            worst = max(worst, float(np.abs(got_score[t, :n] - want).max() / (np.abs(want).max() + 1e-30)))
+            # Selection is checked against the kernel's own scores: exact, ties to the earliest rows.
+            best = np.sort(np.lexsort((np.arange(n), -got_score[t, :n]))[:topk])
+            assert got_sel[t].tolist() == best.tolist(), (start, t, got_sel[t].tolist(), best.tolist())
+            checked += 1
+            if t in (0, chunk - 1) or (start == 40 and t == 5):
+                close_bf16(f"dsa_attend over selection (pos={n - 1})", got_attn[t], attend(qq[t].reshape(qheads, qhd), kcache[best], vcache[best]), min_exact=0.9, max_steps=4.0)
+        if start == 40:
+            assert got_sel[5].tolist() == list(range(topk)), got_sel[5].tolist()
+        ok = worst <= 2e-5
+        print(f"  idx_score/idx_select chunk at {start}: {checked} tokens, score max rel err {worst:.2e}, selections exact {'PASS' if ok else 'FAIL'}")
+        assert ok
+        d.release(8)
+    close_bf16("idx_append keys", d.get(pic, total * hd, BF16), index, min_exact=0.99, max_steps=1.0)
 
 
 def test_moe(d: Dev, rng: np.random.Generator) -> None:
@@ -247,11 +342,89 @@ def test_moe(d: Dev, rng: np.random.Generator) -> None:
     print(f"  moe_publish doorbell: {'PASS' if ok else 'FAIL'}")
     assert ok, (hex(ready), done)
 
-    y = (rng.standard_normal(latent) * 40).astype(F32)
+    y = (rng.standard_normal((3, latent)) * 40).astype(F32)
     weight = bf(rng, latent)
-    pout = d.zeros(latent * 2)
-    d.run("nemo_rms_f32", 1, 256, [d.put(y, F32), d.put(weight, BF16), pout, u32(latent), f32(1e-5)])
-    close_bf16("rms_f32", d.get(pout, latent, BF16), rms(y, weight, 1e-5))
+    pout = d.zeros(3 * latent * 2)
+    d.run("nemo_rms_f32", 3, 256, [d.put(y, F32), d.put(weight, BF16), pout, u32(latent), f32(1e-5)])
+    close_bf16("rms_f32", d.get(pout, 3 * latent, BF16), np.stack([rms(y[t], weight, 1e-5) for t in range(3)]))
+
+
+def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
+    """Chunk routing and the GPU routed experts against the CPU kernel's NumPy reference."""
+    n_exp, top_k, stride, scale = 512, 10, 16, 3.16
+    prank = d.zeros(n_exp * 4)
+    d.run("nemo_lex_lut", n_exp // 256, 256, [prank, u32(n_exp)])
+    order = sorted(range(n_exp), key=str)  # storage order of the records
+    rank = np.argsort(np.array(order))
+    got_rank = d.get(prank, n_exp, np.int32)
+    ok = got_rank.tolist() == rank.tolist()
+    print(f"  lex_lut: {'PASS' if ok else 'FAIL'}")
+    assert ok
+
+    tokens, real = 64, 61
+    logits = (rng.standard_normal((tokens, n_exp)) * 2).astype(F32)
+    logits[3, 17] = logits[3, 400] = 9.0  # a tie among the chosen: the lower index ranks first
+    bias = (rng.standard_normal(n_exp) * 0.05).astype(F32)
+    bias[17] = bias[400]
+    pslot, ppw, pneed = d.zeros(tokens * stride * 4), d.zeros(tokens * stride * 4), d.zeros(n_exp * 4)
+    plog, pbias, pcu = d.put(logits, F32), d.put(bias, F32), cu(d, real)
+    want_slot = np.full((tokens, stride), -1, np.int32)
+    want_w = np.zeros((tokens, stride), np.float64)
+    for t in range(real):
+        score = sigmoid(logits[t].astype(np.float64))
+        top = np.argsort(-(score.astype(F32) + bias), kind="stable")[:top_k]
+        want_slot[t, :top_k] = rank[top]
+        want_w[t, :top_k] = score[top] / score[top].sum() * scale
+    for rep in range(20):  # repeated: the ranking must not depend on thread timing
+        d.run("nemo_zero_u32", n_exp // 256, 256, [pneed, u32(n_exp)])
+        d.run("nemo_moe_route", tokens, 512, [plog, pbias, prank, pslot, ppw, pneed, u32(n_exp), u32(top_k), f32(scale), u32(stride), pcu])
+        got_slot = d.get(pslot, tokens * stride, np.int32).reshape(tokens, stride)
+        assert got_slot.tolist() == want_slot.tolist(), f"moe_route slots differ on repeat {rep}"
+        got_w = d.get(ppw, tokens * stride, F32).reshape(tokens, stride)
+        assert np.abs(got_w - want_w).max() <= 2e-5, f"moe_route weights differ on repeat {rep}"
+    need = d.get(pneed, n_exp, np.uint32)
+    want_need = np.zeros(n_exp, np.uint32)
+    want_need[want_slot[want_slot >= 0]] = 1
+    ok = need.tolist() == want_need.tolist()
+    print(f"  moe_route: slots, weights, tie order and need flags over 20 repeats {'PASS' if ok else 'FAIL'}")
+    assert ok
+
+    # Small expert records, same layout as the checkpoint's; records 0..4 in one buffer, the rest in another.
+    from test_nemo_moe_cpu import reference  # noqa: PLC0415
+
+    latent, hidden, n_rec, k, tok = 96, 4096, 12, 5, 7
+    n1, s1, n2 = hidden * latent // 2, hidden * latent // 32, latent * hidden // 2
+    rec = n1 + s1 + n2 + latent * hidden // 32
+    table = rng.integers(0, 256, size=(n_rec, rec), dtype=np.uint8)
+    table[:, n1 : n1 + s1] = rng.integers(118, 124, size=(n_rec, s1), dtype=np.uint8)
+    table[:, n1 + s1 + n2 :] = rng.integers(118, 124, size=(n_rec, rec - n1 - s1 - n2), dtype=np.uint8)
+    slots = np.full((tok, stride), -1, np.int32)
+    w = np.zeros((tok, stride), F32)
+    for t in range(tok - 1):  # the last token is padding
+        slots[t, :k] = rng.choice([0, 2, 3, 4, 5, 7, 9, 11], size=k, replace=False)
+        w[t, :k] = rng.random(k)
+    need = np.zeros(n_rec, np.uint32)
+    need[slots[slots >= 0]] = 1
+    ppool = d.put(np.full((n_rec, rec), 0xAA, np.uint8), np.uint8)
+    d.drv.launch(MOD, "nemo_exp_fetch", (-(-rec // (16 * 256)), n_rec, 1), (256, 1, 1), [d.put(table[:5], np.uint8), d.put(table[5:], np.uint8), ppool, d.put(need, np.uint32), u32(5), u32(rec)])
+    pool = d.get(ppool, n_rec * rec, np.uint8).reshape(n_rec, rec)
+    ok = all((pool[r] == table[r]).all() if need[r] else (pool[r] == 0xAA).all() for r in range(n_rec))
+    print(f"  exp_fetch (split buffers, only needed records): {'PASS' if ok else 'FAIL'}")
+    assert ok
+    x = r16(rng.standard_normal((tok, latent)).astype(F32) * 2.0)
+    pslots, pw = d.put(slots, np.int32), d.put(w, F32)
+    for quant in (False, True):
+        xin = act_quant(x) if quant else x  # the latent arrives already quantised
+        phid, pyp, py = d.zeros(tok * k * hidden * 2), d.zeros(tok * k * latent * 4), d.zeros(tok * latent * 4)
+        d.drv.launch(MOD, "nemo_exp_w1", (hidden // 256, tok * k, 1), (256, 1, 1), [ppool, pslots, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(k), u32(stride), u32(2 if quant else 0), u32(rec)])
+        d.drv.launch(MOD, "nemo_exp_w2", (-(-latent // 256), tok * k, 1), (256, 1, 1), [ppool, pslots, phid, pyp, u32(latent), u32(hidden), u32(k), u32(stride), u32(rec)])
+        d.run("nemo_exp_sum", -(-tok * latent // 256), 256, [pyp, pslots, pw, py, u32(latent), u32(k), u32(stride), u32(tok)])
+        got = d.get(py, tok * latent, F32).reshape(tok, latent)
+        want = np.zeros((tok, latent))
+        for t in range(tok - 1):
+            want[t] = sum(float(w[t, j]) * reference(table[slots[t, j]], latent, hidden, x[t], quant) for j in range(k))
+        close_f32(f"exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-5)
+        assert not got[tok - 1].any(), "the padding token produced output"
 
 
 def main() -> int:
@@ -267,7 +440,7 @@ def main() -> int:
     rng = np.random.default_rng(2026)
     with CudaDriver(args.gpu) as drv:
         drv.load_cubin(MOD, Path(cubin))
-        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_moe):
+        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_index, test_moe, test_gpu_experts):
             print(f"L0 {test.__name__}:")
             dev = Dev(drv)
             try:

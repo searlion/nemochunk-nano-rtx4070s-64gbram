@@ -1,43 +1,54 @@
-# Primary `kern-edge bench` workload: single-sequence decode, the only step
-# program this package ships so far (prompts are stepped through `decode`).
-# Weights sum to 10.0; contexts are non-decreasing.
+# Generated deterministically by `scripts/gen.py --write-workloads`.
+# Profile: `agent` (`serve_max_context=32768`, `max_seqs=1`, `spec_tokens=0`).
+# Strictly 10.0-normalized weights (`80% BS=1 / 20% B>1` when `max_seqs >= 2`),
+# ordered by monotonically non-decreasing total KV (`context * seqs`) for stable elastic VMM benching.
 
 [[scenarios]]
-name = "decode_ctx64"
+name = "prefill_4k"
+phase = "prefill"
+rows = 4096
+seqs = 1
+context = 4096
+weight = 1.5
+warmup = 1
+iters = 2
+
+[[scenarios]]
+name = "decode_ctx4k"
 phase = "decode"
 rows = 1
 seqs = 1
-context = 64
-weight = 3.0
-warmup = 8
-iters = 64
+context = 4096
+weight = 1.5
+warmup = 3
+iters = 15
 
 [[scenarios]]
-name = "decode_ctx512"
+name = "decode_b1_ctx16k"
 phase = "decode"
 rows = 1
 seqs = 1
-context = 512
-weight = 4.0
-warmup = 8
-iters = 64
+context = 16384
+weight = 5.5
+warmup = 3
+iters = 15
 
 [[scenarios]]
-name = "decode_ctx1k"
+name = "prefill_tail_32k"
+phase = "prefill"
+rows = 4096
+seqs = 1
+context = 32768
+weight = 1
+warmup = 1
+iters = 2
+
+[[scenarios]]
+name = "decode_ctx32k"
 phase = "decode"
 rows = 1
 seqs = 1
-context = 1024
-weight = 2.0
-warmup = 8
-iters = 64
-
-[[scenarios]]
-name = "decode_ctx2k"
-phase = "decode"
-rows = 1
-seqs = 1
-context = 2040
-weight = 1.0
-warmup = 8
-iters = 64
+context = 32768
+weight = 0.5
+warmup = 3
+iters = 10
