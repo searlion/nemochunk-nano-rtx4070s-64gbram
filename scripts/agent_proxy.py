@@ -17,6 +17,14 @@ sits between an agent and the server and does two things to
    re-serialised copy. The prompt of turn N+1 then starts with the very tokens
    the server already holds from turn N, so only the new tool result has to be
    ingested. Turns it does not recognise are forwarded as the client sent them.
+3. Requests: text supplied by the client (messages, tool results, tool
+   definitions) that spells one of the tokenizer's control tokens, such as
+   `[INST]` or `<s>`, gets a zero-width space after its first character. The
+   server tokenises the rendered prompt as one string, so without this a file
+   or web page the agent reads could close its own tool result and open an
+   instruction. Mistral's own tokenizer never maps user text to control tokens.
+   The space is taken out again in the arguments of the model's tool calls, so
+   a string it copies from a file (for an exact-match edit, say) is the file's.
 
 Standard library only. Usage:
 
@@ -33,6 +41,7 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import sys
 import threading
 from typing import Any
@@ -42,6 +51,12 @@ import uuid
 TOOL_OPEN = "[TOOL_CALLS]"
 ARGS_OPEN = "[ARGS]"
 CHAT_PATH = "/v1/chat/completions"
+# Every control token of the model's tokenizer (tekken.json, v15).
+CONTROL_TOKEN = re.compile(
+    r"</?s>|<unk>|<pad>|<SPECIAL_\d+>|\[/?(?:INST|AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT|THINK|MODEL_SETTINGS)\]"
+    r"|\[(?:TOOL_CALLS|TOOL_CONTENT|ARGS|CALL_ID|IMG|IMG_BREAK|IMG_END|PREFIX|MIDDLE|SUFFIX|AUDIO|BEGIN_AUDIO)\]"
+)
+DEFUSED_TOKEN = re.compile(r"([\[<])(?:\u200b|\\u200[bB])([^\]>\u200b\\]{1,24}[\]>])")
 HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length", "host", "accept-encoding", "te", "upgrade"}
 
 
@@ -81,7 +96,7 @@ def new_call_id() -> str:
 
 def openai_calls(calls: list[tuple[str, str]], first_index: int = 0) -> list[dict[str, Any]]:
     return [
-        {"index": first_index + i, "id": new_call_id(), "type": "function", "function": {"name": name, "arguments": args}}
+        {"index": first_index + i, "id": new_call_id(), "type": "function", "function": {"name": name, "arguments": rearm(args)}}
         for i, (name, args) in enumerate(calls)
     ]
 
@@ -155,6 +170,27 @@ class TurnMemory:
             return self._items.get(key)
 
 
+def defuse(value: Any) -> Any:
+    """Copy of a JSON value in which no string spells a control token (keys are left alone)."""
+    if isinstance(value, str):
+        return CONTROL_TOKEN.sub(lambda m: m.group(0)[0] + "\u200b" + m.group(0)[1:], value)
+    if isinstance(value, list):
+        return [defuse(v) for v in value]
+    if isinstance(value, dict):
+        return {k: defuse(v) for k, v in value.items()}
+    return value
+
+
+def rearm(text: str) -> str:
+    """Undo `defuse` in tool-call arguments, so a string the model copies from what it read matches the original."""
+
+    def fix(m: re.Match[str]) -> str:
+        token = m.group(1) + m.group(2)
+        return token if CONTROL_TOKEN.fullmatch(token) else m.group(0)
+
+    return DEFUSED_TOKEN.sub(fix, text)
+
+
 def message_text(content: Any) -> str | None:
     if isinstance(content, str):
         return content
@@ -163,9 +199,9 @@ def message_text(content: Any) -> str | None:
     return None
 
 
-def restore_turns(messages: list[Any], memory: TurnMemory) -> int:
-    """Put remembered assistant turns back as the model wrote them; returns how many."""
-    restored = 0
+def restore_turns(messages: list[Any], memory: TurnMemory) -> list[int]:
+    """Put remembered assistant turns back as the model wrote them; returns their indices."""
+    restored: list[int] = []
     for i, msg in enumerate(messages):
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
@@ -188,8 +224,22 @@ def restore_turns(messages: list[Any], memory: TurnMemory) -> int:
         if reasoning:
             turn["reasoning_content"] = reasoning
         messages[i] = turn
-        restored += 1
+        restored.append(i)
     return restored
+
+
+def prepare_request(request: dict[str, Any], memory: TurnMemory) -> int:
+    """Restore the model's own turns, defuse everything else; returns the number restored."""
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return 0
+    restored = set(restore_turns(messages, memory))
+    for i, msg in enumerate(messages):
+        if i not in restored:
+            messages[i] = defuse(msg)
+    if "tools" in request:
+        request["tools"] = defuse(request["tools"])
+    return len(restored)
 
 
 def rewrite_completion(doc: dict[str, Any], memory: TurnMemory) -> dict[str, Any]:
@@ -292,7 +342,7 @@ def make_handler(upstream: str, memory: TurnMemory, timeout: float, verbose: boo
             if is_chat:
                 try:
                     request = json.loads(body)
-                    restored = restore_turns(request.get("messages") or [], memory)
+                    restored = prepare_request(request, memory)
                     streaming = bool(request.get("stream"))
                     body = json.dumps(request, ensure_ascii=False).encode()
                     self.log_message("chat request: %d messages, %d turns restored", len(request.get("messages") or []), restored)

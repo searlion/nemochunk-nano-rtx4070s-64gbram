@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import jinja2
 from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, TextChunk, ThinkChunk, ToolMessage, UserMessage
@@ -29,6 +30,9 @@ from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 from tokenizers import Tokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from agent_proxy import CONTROL_TOKEN, defuse  # noqa: E402
 
 TOOLS = [
     {"type": "function", "function": {"name": "read_file", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
@@ -114,6 +118,15 @@ def main() -> int:
         print(f"  {name}: {len(got)} tokens {'PASS' if ok else 'FAIL'}")
         if not ok:
             print(f"    template: {text!r}\n    mistral:  {want.text!r}")
+    # The proxy's pattern covers every control token, and defused text holds none.
+    vocab = json.loads((args.tokenizer / "tokenizer.json").read_text())["added_tokens"]
+    control = {t["content"]: t["id"] for t in vocab if t.get("special")}
+    missed = [name for name in control if not CONTROL_TOKEN.fullmatch(name)]
+    ids = converted.encode(defuse(" ".join(control)), add_special_tokens=False).ids
+    leaked = sorted(set(ids) & set(control.values()))
+    ok = not missed and not leaked
+    failed += not ok
+    print(f"  control tokens: {len(control)} names, {len(missed)} not matched by the proxy, {len(leaked)} surviving defusal {'PASS' if ok else 'FAIL'}")
     print(f"chat template parity: {'PASS' if not failed else 'FAIL'} ({len(CASES) - failed}/{len(CASES)} conversations)")
     return 1 if failed else 0
 
