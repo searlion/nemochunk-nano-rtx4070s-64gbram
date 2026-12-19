@@ -1,0 +1,113 @@
+# Agent profile: measurements, 2026-12-20
+
+Machine: RTX 4070 SUPER (12,282 MiB, about 200 MiB used by the desktop), Ryzen 5
+7600 (6 cores, AVX-512 BF16), 61.9 GiB RAM, NVMe. Calibrated links: PCIe host to
+GPU 26.9 GB/s, RAM 61.7 GB/s. Checkpoint revision `8b1fcd46`. `kern-edge` 0.1.0.
+Greedy decoding (temperature 0) throughout.
+
+## Speed
+
+Prompt: 3,622 tokens of technical documentation plus a one-line question, then
+40 generated tokens (`kern-edge run --target <profile>`). Reading = prefill
+tokens per second; writing = median decode step.
+
+| Build | Reading | Writing |
+| :--- | ---: | ---: |
+| Experts through the page cache, token by token (`default` topology, start of this work) | 25-35 tok/s | 30.1-30.9 tok/s |
+| Experts pinned in RAM, token by token (`agent_seq`) | 35.4 tok/s | 34.8 tok/s |
+| + chunked prefill, GPU experts, 256-token chunks | 95.8 tok/s | |
+| + 1,024-token chunks | 125 tok/s | |
+| + GDP recurrence, attention and expert kernels restructured | 204 tok/s | |
+| + expert pairs batched per record (one weight decode for 8 tokens) | 303 tok/s | |
+| + expert fetch on a side lane, index scoring restructured (`agent`) | 360 tok/s | 34.3 tok/s |
+| + 2,048-token chunks (`agent_2k`) | 464 tok/s | 34.3 tok/s |
+
+Per layer on a 1,024-token chunk (synthetic inputs, kernels in isolation):
+routed experts 103 ms -> 29 ms, GDP recurrence 57 -> 9 ms, attention over 2,048
+rows 80 -> 19 ms, index scoring over 8k rows 28 -> 3.7 ms.
+
+What is left in a 1,024-token chunk (about 2.7 s): roughly half is copying expert
+records from RAM to VRAM. A chunk needs 320-370 of the 512 experts per layer on
+this text, 31 GiB a chunk, and the PCIe link moves 23.7 GB/s. That cost is per
+chunk, not per token, which is why larger chunks help.
+
+Longer prompt, through the server: a 25,713-token log followed by a question
+about its one `FATAL` line (line 914 of 950). Both profiles answered correctly
+(timestamp, error code, offset in seconds).
+
+| Profile | Whole request | Reading |
+| :--- | ---: | ---: |
+| `agent` | 71.5 s | about 384 tok/s |
+| `agent_2k` | 58.3 s | about 480 tok/s |
+
+Memory: `agent` peaks at 11,301 MiB of VRAM, `agent_2k` at 11,779 MiB; both pin
+47,232 MiB of RAM (resident 49 GiB). Load: 29-30 s with the cache file in the
+page cache, 54 s right after packing it.
+
+## Agent loop
+
+`tests/e2e/agent_loop.py` through `scripts/agent_proxy.py`, profile `agent`:
+find the error in a 600-line log, look it up in a catalogue, name the config
+change. Three read-only tools, client keeps only what the OpenAI format carries.
+
+| Turn | Prompt tokens | Reused from cache | New | Written | Seconds | Tool calls |
+| ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| 0 | 300 | 0 | 300 | 15 | 3.7 | `list_files` |
+| 1 | 344 | 314 | 30 | 37 | 1.5 | `read_file` x2 |
+| 2 | 18,456 | 380 | 18,076 | 80 | 48.7 | `search` |
+| 3 | 18,587 | 18,535 | 52 | 25 | 1.4 | `read_file` |
+| 4 | 18,878 | 18,611 | 267 | 273 | 9.7 | none: final answer |
+
+65.0 s in all, answer correct (`pool.max_connections` to 52). The same task on
+the first chunked build took 113 s (turn 2: 98 s). With a 950-line log the
+model searched instead of reading everything and finished in 28.5 s (6 turns,
+9 tool calls); with the search tool withheld, 36.2 s (5 turns). All correct.
+
+The reuse in turns 3 and 4 depends on the proxy sending each earlier assistant
+turn back as the model wrote it: the client's own copy has no reasoning and
+re-serialised arguments, which is a different token sequence from that turn on.
+
+## Correctness
+
+- GPU kernels against NumPy (`tests/unit/test_nemo_core.py`): pass, including
+  chunked variants, the index kernels (scores to 2.4e-7, selections exact,
+  ties to the earliest rows), routing repeated 20 times, and the GPU experts
+  against the CPU kernel's reference (1.7e-6).
+- CPU expert kernel (`tests/unit/test_nemo_moe_cpu.py`): pass on synthetic and
+  real records (9.7e-8).
+- 5 blocks against the oracle, 203-token prompt in 16-token chunks with the
+  attention top-k set to 8 so that selection is active from the ninth token:
+  16 positions, same top token at all, KL at most 0.0067 (mean 0.0018); the
+  rows the GPU selected are the oracle's (88 of 88 checked).
+- 40 blocks against the oracle, 74-token prompt, residual stream after every
+  block for every token: chunked and token-by-token ingestion are equally far
+  from the oracle (last block, median relative error 7.40% and 7.37%). That
+  distance is the model's own noise floor: an FP8 activation step is about 9%
+  of a value, so a last-bit difference in a product moves some values a whole
+  step. It is why two correct implementations do not agree bit for bit.
+- 40 blocks, chunked against token-by-token ingestion, 1,475-token prompt,
+  next 40 tokens teacher-forced: same top token at 38 of 40, mean KL 0.0075,
+  max 0.040.
+- Chunked prefill is deterministic: two runs give identical bytes in all 219
+  per-block dumps, and identical logits over a 3,622-token prompt.
+- Tokenizer: 21,876 texts, 2,110,093 tokens, 0 mismatches against
+  `mistral_common`. Chat template: 11 conversations with tools, tool calls,
+  tool results and reasoning, token-exact.
+- `kern-edge verify` with the weight cache: `default`, `agent`, `agent_2k`,
+  `agent_seq` all verified.
+
+One defect found and fixed on the way: the routing kernels (`nemo_moe_publish`
+for decode, `nemo_moe_route` for chunks) reused a shared array as scratch while
+other threads could still be reading it, so now and then a token got a wrong
+expert set. In chunked runs it showed up as two identical runs disagreeing; the
+decode kernel had had the same flaw since it was written.
+
+## Not done
+
+- A VRAM cache for the hottest experts during decode. Writing is bound by the
+  CPU's memory bandwidth (17-18 ms of each 29 ms step); simulated on recorded
+  routing traces, a cache of 39 slots per layer would cut that to roughly
+  9-12 ms, but there is under 1 GiB of VRAM left to put it in.
+- Tool calls on the Anthropic endpoint.
+- The published GSM8K protocol (the smoke run below is zero-shot and partial).
+- `compute-sanitizer`, `kern-edge bench` on the workloads, kernel artifact pins.

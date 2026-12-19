@@ -6,8 +6,8 @@ from the published checkpoint (`mistralai/NemoChonk-Nano-95B-A7B-Preview`,
 revision `8b1fcd46`). `tests/ref/refmodel.py` implements exactly what this file
 describes, and is the oracle the kernels are checked against.
 
-Scope: the text trunk, decode only. Vision encoder, MTP head and the sparse
-indexer (contexts above 2048 tokens) are described where known but not built.
+Scope: the text trunk, one sequence. The vision encoder and the MTP head are
+not built.
 
 ## Shape
 
@@ -70,9 +70,18 @@ is known before its mixer runs. Expert work can overlap the mixer.
 - The K/V cache row of the reference is FP8 with one power-of-two scale per 128 values.
 - `p = softmax(q · Kᵀ · 256^-0.5)` over all cached tokens including the current
   one, `o = p · V` per head, concatenated to 4096, quantised, then `wo [3072, 4096]`.
-- Each of the 8 DSA layers has its own indexer that selects the top 2048 tokens.
-  Up to 2048 tokens of context every token is attended, which is the only regime
-  built so far.
+- Up to `dsa.topk` = 2048 tokens of context every cached token is attended.
+  Beyond that each of the 8 DSA layers has its own indexer, which ranks every
+  cached token for the current one; attention is the same softmax over exactly
+  the 2048 best (ties: earliest tokens first, where the reference leaves the
+  order open). Per token, with `x` the layer's normalised input (not quantised):
+  - key: `LayerNorm_128(wk · x)` (weight and bias, eps 1e-6), rounded to BF16
+    and stored as an FP8 row with one power-of-two scale; the current token's
+    key is stored before scoring;
+  - head weights: `w = weights_proj · x` (4 values);
+  - query: `wq_b · aq(LayerNorm_3072(x))`, 4 heads × 128, FP8 per head;
+  - `score[s] = Σ_h w[h] / sqrt(4 · 128) · relu(q[h] · key[s])` for `s` up to
+    and including the current token.
 
 ## Feed-forward
 
@@ -104,5 +113,9 @@ Activation everywhere: `act(x) = relu(16 · tanh(x / 16))²`.
 ## Verified by running the oracle
 
 - "The capital of France is" → " Paris", ".", " It" (greedy).
-- Open items, by how they would show up: MXFP4 nibble order and conv tap order
-  (probe flags in `refmodel.py`), the sparse indexer, MTP wiring, chat template.
+- The oracle includes the indexer (`--dsa-topk` shrinks the top-k so short
+  prompts exercise it). Not checked against the reference implementation
+  itself, which does not run on this machine: bit-level agreement of its MXFP8
+  kernel and its accumulation order.
+- Chat format: `scripts/convert_tokenizer.py`, token-exact against
+  `mistral_common` (`tests/tokenizer/check_chat_template.py`).
