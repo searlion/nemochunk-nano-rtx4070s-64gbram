@@ -1,0 +1,345 @@
+// Routed-expert forward for NemoChonk-Nano on the host CPU (AVX-512).
+//
+// One call evaluates one MoE layer for one token:
+//   y = sum_i weight_i * W2[e_i] * aq(act(W1[e_i] * aq(x)))
+// with x the 768-wide latent, act(v) = relu(16 * tanh(v / 16))^2 rounded to
+// BF16, aq() the MXFP8 dynamic activation quantisation (block 32), and W1/W2
+// packed MXFP4 read in place from the checkpoint mapping (no repacked copy).
+//
+// Expert record layout in the checkpoint (per layer, contiguous, records in
+// lexicographic order of the expert number):
+//   [ w1.weight | w1.weight_scale | w2.weight | w2.weight_scale ]
+//   w1.weight        [hidden, latent / 2]   two FP4 E2M1 per byte, low nibble first
+//   w1.weight_scale  [hidden, latent / 32]  E8M0, value 2^(code - 127)
+//   w2.weight        [latent, hidden / 2]
+//   w2.weight_scale  [latent, hidden / 32]
+#include <immintrin.h>
+#include <kern_edge_cpu_abi.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define NEMO_MAX_LAYER_BUFS 32u
+#define NEMO_MAX_TOPK 16u
+#define NEMO_MAX_LATENT 1024u
+#define NEMO_MAX_HIDDEN 4096u
+#define NEMO_ROWS_A 256u // rows of W1 per task (multiple of 32)
+#define NEMO_ROWS_B 96u  // rows of W2 per task
+#define NEMO_FLAG_ACT_QUANT 1u
+
+typedef struct NemoMoeArgs {
+    const uint8_t* layer_bufs[NEMO_MAX_LAYER_BUFS]; // record tables, one per buffer slot
+    const float* io_x;                               // [latent]
+    const int32_t* io_ids;                           // [top_k]
+    const float* io_w;                               // [top_k]
+    float* io_y;                                     // [latent]
+    uint64_t watch_value;
+    uint32_t latent;
+    uint32_t hidden;
+    uint32_t top_k;
+    uint32_t num_experts;
+    uint32_t split_slot;    // MoE slot whose records span two buffers, or 0xFFFFFFFF
+    uint32_t split_records; // records held by the first of the two buffers
+    uint32_t flags;
+    uint32_t pad;
+} NemoMoeArgs;
+
+typedef struct NemoTaskCtx {
+    const uint8_t* rec[NEMO_MAX_TOPK];
+    uint32_t latent;
+    uint32_t hidden;
+    uint32_t top_k;
+    uint32_t flags;
+} NemoTaskCtx;
+
+// Shared between the two phases of one call. The runtime serialises calls of a
+// worker, so one static instance is enough and nothing is heap-allocated.
+static _Alignas(64) float g_xe[NEMO_MAX_LATENT / 2u];
+static _Alignas(64) float g_xo[NEMO_MAX_LATENT / 2u];
+static _Alignas(64) float g_he[NEMO_MAX_TOPK][NEMO_MAX_HIDDEN / 2u];
+static _Alignas(64) float g_ho[NEMO_MAX_TOPK][NEMO_MAX_HIDDEN / 2u];
+static _Alignas(64) float g_y[NEMO_MAX_TOPK][NEMO_MAX_LATENT];
+
+// FP4 E2M1 code -> 2 * value as int8 (bit 3 is the sign).
+static const int8_t k_fp4_x2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+static inline __m512 nemo_round_bf16(__m512 v) {
+    __m512i bits = _mm512_castps_si512(v);
+    __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), _mm512_set1_epi32(1));
+    bits = _mm512_add_epi32(bits, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
+    return _mm512_castsi512_ps(_mm512_and_si512(bits, _mm512_set1_epi32((int32_t)0xFFFF0000u)));
+}
+
+// Round to FP8 E4M3 (nearest even), saturating at +-448.
+static inline __m512 nemo_round_e4m3(__m512 v) {
+    const __m512 lim = _mm512_set1_ps(448.0f);
+    v = _mm512_max_ps(_mm512_min_ps(v, lim), _mm512_sub_ps(_mm512_setzero_ps(), lim));
+    __m512 e = _mm512_max_ps(_mm512_getexp_ps(v), _mm512_set1_ps(-6.0f));
+    e = _mm512_sub_ps(e, _mm512_set1_ps(3.0f));
+    __m512 scaled = _mm512_scalef_ps(v, _mm512_sub_ps(_mm512_setzero_ps(), e));
+    scaled = _mm512_roundscale_ps(scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    return _mm512_scalef_ps(scaled, e);
+}
+
+// MXFP8 dynamic quantisation of 32 values in place (quantise, then dequantise).
+static inline void nemo_act_quant32(float* v) {
+    __m512 a = _mm512_loadu_ps(v);
+    __m512 b = _mm512_loadu_ps(v + 16);
+    float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b)));
+    union {
+        float f;
+        uint32_t u;
+    } bits;
+    bits.f = amax * (1.0f / 448.0f);
+    uint32_t exponent = (bits.u >> 23) & 0xFFu;
+    uint32_t mantissa = bits.u & 0x7FFFFFu;
+    uint32_t round_up = (mantissa != 0u && (exponent != 0u || mantissa > 0x400000u)) ? 1u : 0u;
+    uint32_t e8m0 = exponent + round_up;
+    if (e8m0 > 254u) {
+        e8m0 = 254u;
+    }
+    if (e8m0 == 0u) {
+        _mm512_storeu_ps(v, _mm512_setzero_ps());
+        _mm512_storeu_ps(v + 16, _mm512_setzero_ps());
+        return;
+    }
+    __m512 shift = _mm512_set1_ps((float)((int32_t)e8m0 - 127));
+    __m512 neg = _mm512_sub_ps(_mm512_setzero_ps(), shift);
+    a = _mm512_scalef_ps(nemo_round_e4m3(_mm512_scalef_ps(a, neg)), shift);
+    b = _mm512_scalef_ps(nemo_round_e4m3(_mm512_scalef_ps(b, neg)), shift);
+    _mm512_storeu_ps(v, a);
+    _mm512_storeu_ps(v + 16, b);
+}
+
+// exp(v) for v <= 0, relative error about 1e-7.
+static inline __m512 nemo_exp_neg(__m512 v) {
+    v = _mm512_max_ps(v, _mm512_set1_ps(-87.0f));
+    __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(v, _mm512_set1_ps(1.44269504088896341f)),
+                                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693359375f), v);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(-2.12194440e-4f), r);
+    __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+    __m512 r2 = _mm512_mul_ps(r, r);
+    p = _mm512_add_ps(_mm512_fmadd_ps(p, r2, r), _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, n);
+}
+
+// act(v) = relu(16 * tanh(v / 16))^2, rounded to BF16.
+static inline __m512 nemo_act(__m512 v) {
+    __m512 z = _mm512_mul_ps(_mm512_max_ps(v, _mm512_setzero_ps()), _mm512_set1_ps(1.0f / 16.0f));
+    // tanh(z) for z >= 0: odd polynomial below 0.25, exponential form above.
+    __m512 z2 = _mm512_mul_ps(z, z);
+    __m512 p = _mm512_set1_ps(62.0f / 2835.0f);
+    p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(-17.0f / 315.0f));
+    p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(2.0f / 15.0f));
+    p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(-1.0f / 3.0f));
+    p = _mm512_fmadd_ps(_mm512_mul_ps(p, z2), z, z);
+    __m512 ex = nemo_exp_neg(_mm512_mul_ps(z, _mm512_set1_ps(-2.0f)));
+    __m512 one = _mm512_set1_ps(1.0f);
+    __m512 big = _mm512_div_ps(_mm512_sub_ps(one, ex), _mm512_add_ps(one, ex));
+    __mmask16 small = _mm512_cmp_ps_mask(z, _mm512_set1_ps(0.25f), _CMP_LT_OQ);
+    __m512 t = _mm512_mul_ps(_mm512_mask_blend_ps(small, big, p), _mm512_set1_ps(16.0f));
+    return nemo_round_bf16(_mm512_mul_ps(t, t));
+}
+
+// out[r] = sum_b scale[r][b] * sum_{i<32} W[r][32 b + i] * x[32 b + i] for rows [row0, row1).
+// `xe` / `xo` hold the even / odd elements of x, already multiplied by 0.5.
+static void nemo_fp4_rows(const uint8_t* w, const uint8_t* scale, uint32_t in_dim, uint32_t row0, uint32_t row1,
+                          const float* xe, const float* xo, float* out) {
+    const uint32_t blocks = in_dim / 32u;
+    const size_t row_bytes = (size_t)in_dim / 2u;
+    const __m128i lut = _mm_loadu_si128((const __m128i*)(const void*)k_fp4_x2);
+    const __m128i low_mask = _mm_set1_epi8(0x0F);
+    for (uint32_t r = row0; r < row1; ++r) {
+        const uint8_t* wr = w + (size_t)r * row_bytes;
+        const uint8_t* sr = scale + (size_t)r * blocks;
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        for (uint32_t b = 0; b < blocks; ++b) {
+            __m128i bytes = _mm_loadu_si128((const __m128i*)(const void*)(wr + (size_t)b * 16u));
+            __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(bytes, low_mask));
+            __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(bytes, 4), low_mask));
+            __m512 flo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+            __m512 fhi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+            __m512 s = _mm512_castsi512_ps(_mm512_set1_epi32((int32_t)((uint32_t)sr[b] << 23)));
+            acc0 = _mm512_fmadd_ps(_mm512_mul_ps(flo, _mm512_loadu_ps(xe + (size_t)b * 16u)), s, acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_mul_ps(fhi, _mm512_loadu_ps(xo + (size_t)b * 16u)), s, acc1);
+        }
+        out[r - row0] = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    }
+}
+
+static void nemo_split_half(const float* v, uint32_t n, float* even, float* odd) {
+    for (uint32_t i = 0; i < n; i += 2u) {
+        even[i / 2u] = v[i] * 0.5f;
+        odd[i / 2u] = v[i + 1u] * 0.5f;
+    }
+}
+
+// Phase A: hidden = aq(act(W1 x)) for one row range of one expert.
+static void nemo_task_w1(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx) {
+    (void)worker_idx;
+    const NemoTaskCtx* t = (const NemoTaskCtx*)user_ctx;
+    const uint32_t per_expert = t->hidden / NEMO_ROWS_A;
+    const uint32_t slot = chunk_id / per_expert;
+    const uint32_t row0 = (chunk_id % per_expert) * NEMO_ROWS_A;
+    const uint8_t* w1 = t->rec[slot];
+    const uint8_t* s1 = w1 + (size_t)t->hidden * (t->latent / 2u);
+    _Alignas(64) float h[NEMO_ROWS_A];
+    nemo_fp4_rows(w1, s1, t->latent, row0, row0 + NEMO_ROWS_A, g_xe, g_xo, h);
+    for (uint32_t i = 0; i < NEMO_ROWS_A; i += 16u) {
+        _mm512_store_ps(h + i, nemo_act(_mm512_load_ps(h + i)));
+    }
+    if ((t->flags & NEMO_FLAG_ACT_QUANT) != 0u) {
+        for (uint32_t i = 0; i < NEMO_ROWS_A; i += 32u) {
+            nemo_act_quant32(h + i);
+        }
+    }
+    nemo_split_half(h, NEMO_ROWS_A, g_he[slot] + row0 / 2u, g_ho[slot] + row0 / 2u);
+}
+
+// Phase B: y = W2 hidden for one row range of one expert.
+static void nemo_task_w2(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx) {
+    (void)worker_idx;
+    const NemoTaskCtx* t = (const NemoTaskCtx*)user_ctx;
+    const uint32_t per_expert = t->latent / NEMO_ROWS_B;
+    const uint32_t slot = chunk_id / per_expert;
+    const uint32_t row0 = (chunk_id % per_expert) * NEMO_ROWS_B;
+    const size_t w1_bytes = (size_t)t->hidden * (t->latent / 2u) + (size_t)t->hidden * (t->latent / 32u);
+    const uint8_t* w2 = t->rec[slot] + w1_bytes;
+    const uint8_t* s2 = w2 + (size_t)t->latent * (t->hidden / 2u);
+    nemo_fp4_rows(w2, s2, t->hidden, row0, row0 + NEMO_ROWS_B, g_he[slot], g_ho[slot], g_y[slot] + row0);
+}
+
+// Rank of `e` among the decimal strings "0" .. "n-1" in lexicographic order.
+static uint32_t nemo_lex_rank(uint32_t e, uint32_t n) {
+    char se[12];
+    uint32_t le = 0;
+    uint32_t v = e;
+    do {
+        se[le++] = (char)('0' + (char)(v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    uint32_t rank = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        char si[12];
+        uint32_t li = 0;
+        v = i;
+        do {
+            si[li++] = (char)('0' + (char)(v % 10u));
+            v /= 10u;
+        } while (v != 0u);
+        // Digits are stored least significant first: compare from the top.
+        uint32_t k = 0;
+        int less = 0;
+        int decided = 0;
+        while (k < li && k < le) {
+            char a = si[li - 1u - k];
+            char b = se[le - 1u - k];
+            if (a != b) {
+                less = a < b;
+                decided = 1;
+                break;
+            }
+            ++k;
+        }
+        if (decided == 0) {
+            less = li < le;
+        }
+        rank += (less != 0) ? 1u : 0u;
+    }
+    return rank;
+}
+
+uint32_t kern_edge_cpu_abi_version(void) {
+    return KERN_EDGE_CPU_ABI_VERSION;
+}
+
+uint32_t nemo_moe_routed__abi_args_size(void) {
+    return (uint32_t)sizeof(NemoMoeArgs);
+}
+
+int32_t nemo_moe_routed(const uint8_t* args_pack, uint32_t args_size, const KernCpuCtx* ctx) {
+    if (args_pack == NULL || ctx == NULL) {
+        return -1;
+    }
+    if (ctx->abi_version != KERN_EDGE_CPU_ABI_VERSION || ctx->struct_size < sizeof(KernCpuCtx)) {
+        return -2;
+    }
+    if (args_size < sizeof(NemoMoeArgs) || ctx->parallel_steal == NULL) {
+        return -3;
+    }
+    const NemoMoeArgs* a = (const NemoMoeArgs*)(const void*)args_pack;
+    if (a->watch_value != ctx->watch_value) {
+        return -4;
+    }
+    // Doorbell payload: (MoE slot + 1) in bits [63:48].
+    const uint32_t slot_plus_1 = (uint32_t)(ctx->watch_value >> 48);
+    if (slot_plus_1 == 0u) {
+        return -5;
+    }
+    const uint32_t moe_slot = slot_plus_1 - 1u;
+    if (a->latent == 0u || a->latent > NEMO_MAX_LATENT || a->latent % NEMO_ROWS_B != 0u || a->latent % 32u != 0u ||
+        a->hidden == 0u || a->hidden > NEMO_MAX_HIDDEN || a->hidden % NEMO_ROWS_A != 0u || a->top_k == 0u ||
+        a->top_k > NEMO_MAX_TOPK) {
+        return -6;
+    }
+    const size_t rec_bytes = 2u * ((size_t)a->hidden * (a->latent / 2u)) + (size_t)a->hidden * (a->latent / 32u) +
+                             (size_t)a->latent * (a->hidden / 32u);
+
+    NemoTaskCtx t;
+    t.latent = a->latent;
+    t.hidden = a->hidden;
+    t.top_k = a->top_k;
+    t.flags = a->flags;
+    for (uint32_t i = 0; i < a->top_k; ++i) {
+        const int32_t id = a->io_ids[i];
+        if (id < 0 || (uint32_t)id >= a->num_experts) {
+            return -7;
+        }
+        uint32_t rank = nemo_lex_rank((uint32_t)id, a->num_experts);
+        // Buffer slots: MoE slot s lives in buffer s, except that the split
+        // slot takes two buffers and shifts every later slot by one.
+        uint32_t buf = moe_slot;
+        if (a->split_slot != 0xFFFFFFFFu) {
+            if (moe_slot > a->split_slot) {
+                buf = moe_slot + 1u;
+            } else if (moe_slot == a->split_slot && rank >= a->split_records) {
+                buf = moe_slot + 1u;
+                rank -= a->split_records;
+            }
+        }
+        if (buf >= NEMO_MAX_LAYER_BUFS || a->layer_bufs[buf] == NULL) {
+            return -8;
+        }
+        t.rec[i] = a->layer_bufs[buf] + (size_t)rank * rec_bytes;
+    }
+
+    _Alignas(64) float xq[NEMO_MAX_LATENT];
+    for (uint32_t i = 0; i < a->latent; ++i) {
+        xq[i] = a->io_x[i];
+    }
+    if ((a->flags & NEMO_FLAG_ACT_QUANT) != 0u) {
+        for (uint32_t i = 0; i < a->latent; i += 32u) {
+            nemo_act_quant32(xq + i);
+        }
+    }
+    nemo_split_half(xq, a->latent, g_xe, g_xo);
+
+    ctx->parallel_steal(ctx->pool_handle, a->top_k * (a->hidden / NEMO_ROWS_A), nemo_task_w1, &t);
+    ctx->parallel_steal(ctx->pool_handle, a->top_k * (a->latent / NEMO_ROWS_B), nemo_task_w2, &t);
+
+    // Weighted sum in routing order, so the result does not depend on scheduling.
+    for (uint32_t j = 0; j < a->latent; j += 16u) {
+        __m512 acc = _mm512_setzero_ps();
+        for (uint32_t i = 0; i < a->top_k; ++i) {
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(a->io_w[i]), _mm512_load_ps(g_y[i] + j), acc);
+        }
+        _mm512_storeu_ps(a->io_y + j, acc);
+    }
+    return 0;
+}

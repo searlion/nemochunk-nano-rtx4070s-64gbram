@@ -70,3 +70,9 @@ source = "kernels/cpu/example_cpu.c"
 entries = ["kern_cpu_example_op"]
 abi = "cpu_cabi"
 sha256 = {}
+
+[cpu_kernels.nemo_moe_cpu]
+source = "kernels/cpu/nemo_moe_cpu.c"
+entries = ["nemo_moe_routed"]
+abi = "cpu_cabi"
+sha256 = {}
