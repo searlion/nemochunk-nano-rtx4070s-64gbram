@@ -26,16 +26,42 @@ if _SCRIPTS_DIR not in sys.path:
 
 from _common import ROOT, atomic_write_text  # noqa: E402
 
-# Mistral v15 instruct format, as mistral_common renders it. `reasoning_effort`
-# is one of low | high | max (default high); a caller that only says "no
-# thinking" gets low.
+# Mistral v15 instruct format, as mistral_common renders it (checked by
+# tests/tokenizer/check_chat_template.py). `reasoning_effort` is one of
+# low | high | max (default high); a caller that only says "no thinking" gets low.
+# Tools sit right after the leading system prompt, so an agent's tool list is
+# part of the prefix every turn shares. An assistant turn is
+# [THINK]reasoning[/THINK]content[TOOL_CALLS]name[ARGS]{json}...</s>; a tool
+# result is [TOOL_RESULTS]content[/TOOL_RESULTS]. `tojson` is the server's
+# Python-style serialiser (", " and ": " separators, no ASCII escaping).
 CHAT_TEMPLATE = (
+    "{%- macro text(c) -%}"
+    "{%- if c is string -%}{{- c -}}"
+    "{%- elif c is iterable and c is not mapping -%}"
+    "{%- for part in c -%}"
+    "{%- if part is string -%}{{- part -}}"
+    "{%- elif part['type'] == 'text' -%}{{- part['text'] -}}{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- endif -%}"
+    "{%- endmacro -%}"
     "{{- bos_token }}"
     "{%- if messages and messages[0]['role'] == 'system' %}"
-    "{{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' }}"
+    "{{- '[SYSTEM_PROMPT]' + text(messages[0]['content']) + '[/SYSTEM_PROMPT]' }}"
     "{%- set loop_messages = messages[1:] %}"
     "{%- else %}"
     "{%- set loop_messages = messages %}"
+    "{%- endif %}"
+    "{%- if tools is defined and tools %}"
+    "{{- '[AVAILABLE_TOOLS][' }}"
+    "{%- for tool in tools %}"
+    "{%- set fn = tool['function'] if 'function' in tool else tool %}"
+    "{%- set params = fn['parameters'] if 'parameters' in fn else (fn['input_schema'] if 'input_schema' in fn else {}) %}"
+    "{{- '{\"type\": \"function\", \"function\": {\"name\": ' + (fn['name'] | tojson) }}"
+    "{{- ', \"description\": ' + ((fn['description'] if 'description' in fn and fn['description'] else '') | tojson) }}"
+    "{{- ', \"parameters\": ' + (params | tojson) + '}}' }}"
+    "{%- if not loop.last %}{{- ', ' }}{%- endif %}"
+    "{%- endfor %}"
+    "{{- '][/AVAILABLE_TOOLS]' }}"
     "{%- endif %}"
     "{%- if reasoning_effort is defined and reasoning_effort %}"
     "{%- set effort = reasoning_effort %}"
@@ -47,9 +73,25 @@ CHAT_TEMPLATE = (
     "{{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + effort + '\"}[/MODEL_SETTINGS]' }}"
     "{%- for message in loop_messages %}"
     "{%- if message['role'] == 'user' %}"
-    "{{- '[INST]' + message['content'] + '[/INST]' }}"
+    "{{- '[INST]' + text(message['content']) + '[/INST]' }}"
+    "{%- elif message['role'] == 'system' %}"
+    "{{- '[SYSTEM_PROMPT]' + text(message['content']) + '[/SYSTEM_PROMPT]' }}"
     "{%- elif message['role'] == 'assistant' %}"
-    "{{- message['content'] + eos_token }}"
+    "{%- if 'reasoning_content' in message and message['reasoning_content'] %}"
+    "{{- '[THINK]' + message['reasoning_content'] + '[/THINK]' }}"
+    "{%- endif %}"
+    "{%- if 'content' in message and message['content'] %}{{- text(message['content']) }}{%- endif %}"
+    "{%- if 'tool_calls' in message and message['tool_calls'] %}"
+    "{%- for call in message['tool_calls'] %}"
+    "{%- set fn = call['function'] if 'function' in call else call %}"
+    "{%- set args = fn['arguments'] if 'arguments' in fn else (fn['input'] if 'input' in fn else {}) %}"
+    "{{- '[TOOL_CALLS]' + fn['name'] + '[ARGS]' }}"
+    "{%- if args is string %}{{- args }}{%- else %}{{- args | tojson }}{%- endif %}"
+    "{%- endfor %}"
+    "{%- endif %}"
+    "{{- eos_token }}"
+    "{%- elif message['role'] == 'tool' %}"
+    "{{- '[TOOL_RESULTS]' + text(message['content']) + '[/TOOL_RESULTS]' }}"
     "{%- endif %}"
     "{%- endfor %}"
 )
