@@ -76,3 +76,21 @@ source = "kernels/cpu/nemo_moe_cpu.c"
 entries = ["nemo_moe_routed"]
 abi = "cpu_cabi"
 sha256 = {}
+
+[cuda_kernels.nemo_core]
+source = "kernels/cuda/nemo_core.cu"
+entries = [
+    "nemo_zero_u32",
+    "nemo_fp8_round_w",
+    "nemo_embed_wide",
+    "nemo_wide_read",
+    "nemo_wide_write",
+    "nemo_act_quant",
+    "nemo_gdp_conv",
+    "nemo_gdp_recur",
+    "nemo_dsa_append",
+    "nemo_dsa_attend",
+    "nemo_moe_publish",
+    "nemo_rms_f32",
+]
+sha256 = {}

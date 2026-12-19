@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -25,6 +26,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from nemo_manifest import build_manifest, read_headers  # noqa: E402
 from _common import (  # noqa: E402
     ROOT,
     atomic_write_text,
@@ -1357,7 +1359,14 @@ def write_kern_edge_toml(
         tcfg.pop("weights_dir", None)
         tcfg.pop("tokenizer_dir", None)
         tcfg["weights"] = rel_or_abs(checkpoint, base=base_dir)
-        tcfg["tokenizer"] = rel_or_abs(checkpoint, base=base_dir)
+        # The checkpoint may ship a non-HF tokenizer; then use the converted one, if built.
+        converted = ROOT / "artifacts" / "tokenizer"
+        if (checkpoint / "tokenizer.json").is_file():
+            tcfg["tokenizer"] = rel_or_abs(checkpoint, base=base_dir)
+        elif (converted / "tokenizer.json").is_file():
+            tcfg["tokenizer"] = rel_or_abs(converted, base=base_dir)
+        else:
+            tcfg.pop("tokenizer", None)
     if draft_weights is not None:
         tcfg["draft_weights"] = rel_or_abs(draft_weights, base=base_dir)
     if kew_cache is not None:
@@ -1446,13 +1455,34 @@ def main(argv: list[str] | None = None) -> None:
     )
     kernels_dir = ROOT / build_index["artifacts_dir"]
 
-    manifest = generate_starter_manifest(
-        model_cfg=model_cfg,
-        profile_name=args.profile,
-        profile_cfg=profile_cfg,
-        build_index=build_index,
-        num_layers_override=args.num_layers,
-    )
+    if str(model_cfg.get("model", {}).get("model_type", "")) == "nemochonk":
+        checkpoint = args.checkpoint or (Path(os.environ["NEMO_CKPT"]) if os.environ.get("NEMO_CKPT") else None)
+        if checkpoint is None or not checkpoint.is_dir():
+            raise SystemExit("This model needs `--checkpoint <dir>` (or NEMO_CKPT): expert buffers follow the shard layout.")
+        args.checkpoint = checkpoint
+        params_path = checkpoint / "params.json"
+        if not params_path.is_file():
+            params_path = ROOT / "checkpoint-meta" / "params.json"
+        num_blocks = args.num_layers if args.num_layers is not None else profile_cfg.get("num_blocks")
+        manifest = build_manifest(
+            ManifestBuilder(f"{model_cfg['model']['name']}-{args.profile}"),
+            params=json.loads(params_path.read_text(encoding="utf-8")),
+            tensors=read_headers(checkpoint),
+            build_index=build_index,
+            max_context=int(profile_cfg.get("serve_max_context", 2048)),
+            num_blocks=int(num_blocks) if num_blocks else None,
+            act_quant=bool(profile_cfg.get("act_quant", True)),
+            fp8_kv=bool(profile_cfg.get("fp8_kv", True)),
+            fp8_weights=bool(profile_cfg.get("fp8_weights", True)),
+        )
+    else:
+        manifest = generate_starter_manifest(
+            model_cfg=model_cfg,
+            profile_name=args.profile,
+            profile_cfg=profile_cfg,
+            build_index=build_index,
+            num_layers_override=args.num_layers,
+        )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")
     atomic_write_text(out_path, json.dumps(manifest, indent=2) + "\n")

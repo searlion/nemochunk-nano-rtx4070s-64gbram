@@ -261,7 +261,7 @@ class Model:
     # ---- feed-forward --------------------------------------------------
     def mlp(self, prefix: str, x: np.ndarray) -> np.ndarray:
         fp8 = self.args.fp8_weights
-        hidden = self.act(self.c.fp8_weight(prefix + ".w1", fp8) @ self.aq(x))
+        hidden = self.act(r16(self.c.fp8_weight(prefix + ".w1", fp8) @ self.aq(x)))
         return r16(self.c.fp8_weight(prefix + ".w2", fp8) @ self.aq(hidden))
 
     def expert_matvec(self, name: str, x: np.ndarray) -> np.ndarray:
