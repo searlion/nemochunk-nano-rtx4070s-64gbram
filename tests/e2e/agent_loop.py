@@ -118,6 +118,7 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:8012/v1")
     ap.add_argument("--model", default="nemochonk")
     ap.add_argument("--log-lines", type=int, default=600, help="length of the log the agent has to read (about 25 tokens a line)")
+    ap.add_argument("--no-search", action="store_true", help="withhold the search tool, so the log has to be read into the context")
     ap.add_argument("--max-turns", type=int, default=12)
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--reasoning-effort", default=None, help="low | high | max (template default: high)")
@@ -129,9 +130,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="agent-loop-") as tmp:
         root = Path(tmp)
         facts = build_workspace(root, args.log_lines)
+        tools = [t for t in TOOLS if not (args.no_search and t["function"]["name"] == "search")]
         messages: list[dict] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": TASK}]
         for turn in range(args.max_turns):
-            payload = {"model": args.model, "messages": messages, "tools": TOOLS, "temperature": 0, "max_tokens": args.max_tokens}
+            payload = {"model": args.model, "messages": messages, "tools": tools, "temperature": 0, "max_tokens": args.max_tokens}
             if args.reasoning_effort:
                 payload["reasoning_effort"] = args.reasoning_effort
             t0 = time.perf_counter()

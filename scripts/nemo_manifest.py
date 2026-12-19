@@ -271,7 +271,7 @@ def build_manifest(
     )
     mb.add_arena("mailbox", {"tier": "host_mapped", "numa": "gpu_local", "coherent": True})
 
-    tok_buckets = sorted({b for b in (1, 16, 64, 256, 1024, max_tokens) if b <= max_tokens})
+    tok_buckets = sorted({b for b in (1, 16, 64, 256, 512, 1024, 2048, max_tokens) if b <= max_tokens})
     mb.add_var("tokens", {"max": max_tokens, "role": "total_tokens", "graph_mode": "bucket", "buckets": tok_buckets})
     mb.add_var("seqs", {"max": 1, "role": "num_seqs", "graph_mode": "update_node"})
     ctx_buckets = sorted({b for b in (256, 512, 1024, 2048, 8192, 32768, max_context) if b <= max_context})

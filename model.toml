@@ -52,8 +52,9 @@ supported_cpu_isas = [
 # worker straight from the checkpoint's page-cache mapping.
 
 [profiles.default]
-description = "All 40 blocks, single-token decode, CPU routed experts"
+description = "All 40 blocks, token-by-token, CPU routed experts from the page cache (no pinned RAM), 4k context"
 topology = "cpu_all"
+serve_max_context = 4096
 kv_mode = "direct"
 workload = "workloads/chat.toml"
 guard = "workloads/slice_guard.toml"
@@ -81,6 +82,15 @@ guard = "workloads/slice_guard.toml"
 description = "Long agentic sessions: experts pinned in RAM, chunked GPU prefill, sparse-attention index for long context"
 topology = "uva"
 max_tokens = 1024
+serve_max_context = 32768
+kv_mode = "direct"
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"
+
+[profiles.agent_2k]
+description = "agent with 2048-token prefill chunks: about 30% faster ingestion for about 480 MiB more VRAM (leaves ~500 MiB of 12 GiB)"
+topology = "uva"
+max_tokens = 2048
 serve_max_context = 32768
 kv_mode = "direct"
 workload = "workloads/serve.toml"
