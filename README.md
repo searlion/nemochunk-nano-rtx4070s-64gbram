@@ -13,7 +13,9 @@ download those from Mistral's Hugging Face repository and this package builds
 its own cache from them (about 8 minutes, once).
 
 Measured on an RTX 4070 SUPER + Ryzen 5 7600 + 64 GB DDR5
-([all measurements](results/2026-12-20-agent-profile.md)):
+([all measurements](results/2026-12-20-agent-profile.md); write-ups of the
+[speed-up](docs/speedup.md), [what was changed](docs/optimizations.md) and
+[the quality checks](docs/quality.md)):
 
 | | |
 | :--- | :--- |

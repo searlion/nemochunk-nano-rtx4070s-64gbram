@@ -1,0 +1,134 @@
+# Checking that the speed-up did not cost quality
+
+What "no degradation" means for this model, the tests that were run, their
+results, and what was not tested. For the changes being checked, see
+[optimizations.md](optimizations.md).
+
+## Summary
+
+- The optimised path and the unoptimised path give the same answers: 48 of 50
+  on a GSM8K sample for both, with the same answer on all 50 questions.
+- Both are equally close to an independent reference implementation.
+- They do not produce identical numbers, and cannot: see the next section.
+- One real defect was found by these checks and fixed. It was in the baseline
+  too.
+
+## Why "bit-identical" is not the test
+
+The optimisations change which processor does the arithmetic and in what order.
+Floating-point sums depend on order in their last digit. This model then
+rounds its internal values to 8 bits at many points, which turns some last-digit
+differences into visible ones. Two correct implementations of this model
+therefore drift a few percent apart inside the network while predicting the
+same words.
+
+So the checks compare predictions, not raw numbers:
+
+- **Top-token agreement**: do both pick the same next word?
+- **KL divergence**: how far apart are the two probability distributions over
+  the next word? 0 is identical; values around 0.01 are small.
+- **Distance to an independent reference**: is the fast path any further from
+  the reference than the slow path is?
+
+## The tests and their results
+
+"Optimised" is the `agent` profile (prompt read in chunks, experts on the GPU).
+"Unoptimised" is `agent_seq` (one token at a time, experts on the CPU) built
+from the same code. The reference ("oracle") is a separate NumPy
+implementation written from the published model source, `tests/ref/refmodel.py`.
+
+| # | Test | Result |
+| ---: | :--- | :--- |
+| 1 | Each GPU and CPU kernel against plain NumPy maths | All pass; largest error 1.7e-6 |
+| 2 | First 5 blocks against the oracle, chunked reading with long-context selection active, 203-token prompt | Same top token at 16 of 16 positions; KL at most 0.0067 |
+| 3 | Full model, optimised and unoptimised each against the oracle, 74-token prompt, every token, every block | Equally far: 7.40% and 7.37% in the last block |
+| 4 | Full model, optimised against unoptimised, 1,475-token prompt, next 40 tokens | Same top token at 38 of 40; mean KL 0.0075, max 0.040 |
+| 5 | Same prompt twice on the optimised path | Identical, byte for byte |
+| 6 | GSM8K, first 50 test questions, both paths | 48 of 50 on each; same answer on 50 of 50; same two misses |
+| 7 | Find one line in a 25,713-token log | Correct (timestamp, error code, offset) |
+| 8 | End-to-end agent task with tool calls, 18.9k tokens of context | Correct in 5 turns |
+| 9 | Tokenizer and chat format against Mistral's own library | Token-exact: 21,876 texts and 11 tool-use conversations, 0 mismatches |
+
+What each one rules out:
+
+- **1** catches a wrong kernel. **2** catches kernels that are right alone but
+  wired together wrongly, and checks that the long-context selection picks the
+  same tokens as the reference (88 of 88 checked).
+- **3** is the central result. If chunked reading lost accuracy, it would sit
+  further from the oracle than the token-by-token path. It does not.
+- **4** measures the two paths against each other directly. With KL no higher
+  than 0.040, the two positions where the top token differs are ones where two
+  candidates were close.
+- **5** rules out timing-dependent results.
+- **6** to **8** check that the differences in 3 and 4 do not change outcomes
+  on tasks. In test 6 the wording of the reasoning differs between the paths on
+  47 of 50 questions; the final answers do not differ on any.
+- **9** checks the input side: a prompt reaches the model as the same tokens
+  Mistral's tooling would produce.
+
+## A defect these checks found
+
+Test 5 first failed: two identical runs disagreed. The cause was a race in the
+kernel that picks experts, which occasionally gave a token a wrong set. The
+same flaw was in the baseline's kernel. It is fixed in both; the test now
+repeats routing 20 times.
+
+## Known differences and gaps
+
+- **Results depend slightly on how a prompt is split into chunks.** The same
+  3,622-token prompt in 1,024-token and 2,048-token chunks: KL 0.012, and a
+  different top token where two candidates stood at 27% and 24%. The cause is
+  the GPU maths library (cuBLASLt) rounding differently for different batch
+  sizes, amplified as described above. A request is repeatable; a request and
+  the same text arriving across several turns may differ at a near-tie.
+- **One runtime invariant fails at its default tolerance** for that reason
+  (chunk invariance: symmetric KL 0.043 against a limit of 0.0001, same top
+  token). Graph replay and cache eviction invariants pass exactly.
+- **Not compared against a running reference.** vLLM cannot run this model on
+  this machine, so the oracle is a reimplementation from its source.
+- **Small samples.** 50 GSM8K questions, zero-shot, is a smoke test and not the
+  published benchmark protocol. One long-context retrieval, one agent task.
+- **Not run**: GPU memory-error tooling (`compute-sanitizer`).
+
+## Running the checks
+
+Setup is in the [README](../README.md). GPU needed unless noted.
+
+```bash
+# 1. Kernels
+python tests/unit/test_nemo_core.py
+python tests/unit/test_nemo_moe_cpu.py --ckpt "$NEMO_CKPT"
+
+# 2. Five blocks against the oracle
+python scripts/gen.py --machine machine.toml --profile block0_agent --checkpoint "$NEMO_CKPT" --write-config
+kern-edge run --target block0_agent --prompt "<text>" --steps 16 --temperature 0 \
+  --dump-tensors build/t --dump-buffers streams,logits
+python tests/ref/compare_run.py --run build/t --ckpt "$NEMO_CKPT" --num-blocks 5 --dsa-topk 8 --max-tokens 16
+
+# 6. GSM8K on one path; repeat with --target agent_seq and compare
+python tests/e2e/run_eval.py --mode batch --task-type gsm8k --dataset <gsm8k test parquet> \
+  --chat --limit 50 --target agent --max-tokens 2048 --temperature 0 \
+  --reasoning-open "[THINK]" --reasoning-close "[/THINK]" --out-jsonl build/gsm8k_agent.jsonl
+
+# 8. Agent task (server and proxy running)
+python tests/e2e/agent_loop.py --base-url http://127.0.0.1:8012/v1
+
+# 9. Tokenizer and chat format (no GPU)
+uv run --no-project --with mistral-common --with "tokenizers==0.22.1" \
+  python tests/tokenizer/check_parity.py --checkpoint "$NEMO_CKPT"
+uv run --no-project --with mistral-common --with jinja2 --with "tokenizers==0.22.1" \
+  python tests/tokenizer/check_chat_template.py --checkpoint "$NEMO_CKPT"
+```
+
+Tests 3 and 4 were run with per-block dumps (`--dump-after-call`) and ad-hoc
+comparison scripts that are not in the repository; 7 was a single request to
+the server. Full figures: [results/2026-12-20-agent-profile.md](../results/2026-12-20-agent-profile.md).
+
+## Wording to use and to avoid
+
+- Fine: "The optimised and unoptimised paths gave the same answers on every
+  test task, and are equally close to a reference implementation."
+- Avoid: "lossless", "bit-identical" or "identical output". Outputs differ in
+  wording at near-ties.
+- Avoid: "matches vLLM". That comparison was not run.
+- Avoid quoting 96% as a GSM8K score. It is 48 of 50 on a smoke sample.
