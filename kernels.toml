@@ -134,4 +134,4 @@ entries = [
     "nemo_spec_accept",
     "nemo_spec_rollback",
 ]
-sha256 = { sm_89 = "c1355d2dc8eaeba51e5b576837641c5157fd3b9356e1904a0a4da56ac25b0161" }
+sha256 = { sm_89 = "89e415f920029612d66b3384796a23ea3ed4d0dff6a141247920800c6abad9a0" }

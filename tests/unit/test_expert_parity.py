@@ -51,7 +51,7 @@ def gpu_pairs(d: Dev, records: np.ndarray, x: np.ndarray, slots: np.ndarray, lat
     phid, pyp = d.zeros(tokens * top_k * hidden * 2), d.zeros(tokens * top_k * latent * 4)
     tail = [u32(rec), u32(STRIDE), u32(base)]
     d.drv.launch(MOD, "nemo_exp_w1_one", (hidden // 32, tokens * top_k, 1), (512, 1, 1), [*pool, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(top_k), u32(2 if quant else 0), *tail])
-    entry, grid, block = ("nemo_exp_w2_cols_one", 1, latent // 2) if cols else ("nemo_exp_w2_one", latent // 32, 512)
+    entry, grid, block = ("nemo_exp_w2_cols_one", latent // 256, 128) if cols else ("nemo_exp_w2_one", latent // 32, 512)
     d.drv.launch(MOD, entry, (grid, tokens * top_k, 1), (block, 1, 1), [*pool, phid, pyp, u32(latent), u32(hidden), u32(top_k), *tail])
     out = d.get(pyp, tokens * top_k * latent, F32).reshape(tokens, top_k, latent)
     d.release(6)

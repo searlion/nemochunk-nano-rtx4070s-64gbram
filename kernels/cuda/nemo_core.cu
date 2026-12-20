@@ -1805,9 +1805,9 @@ __global__ void nemo_moe_route_dec(const float* logits, const float* bias, const
     }
 }
 
-// After the router of a decode step: ring the CPU worker for the pairs it has
-// to evaluate (or mark the layer done when there are none), then keep the VRAM
-// expert cache.
+// After the router of a decode step: keep the VRAM expert cache, then ring the CPU
+// worker for the pairs it has to evaluate (or mark the layer done when there are
+// none).
 //
 // The cache is a pool of `num_slots` records shared by all MoE layers.
 //   map_all[layer][expert]  1 + slot of a cached record, 0 if not cached
@@ -1818,11 +1818,12 @@ __global__ void nemo_moe_route_dec(const float* logits, const float* bias, const
 // the least used record of the pool if it is used more by `margin`, or a free
 // slot. Slots this step reads are never replaced. The choice goes to
 // `req[i] = {record index in the layer, slot}` ({-1, -1}: nothing) for
-// nemo_exp_promote, which copies the record; it is first read by a later step.
+// nemo_exp_promote, which copies the record, and the pairs of these experts move
+// from the worker's list (`mb_ids`) to the GPU's (`pair_slot`).
 // Ties go to the lowest expert and the lowest slot, so the cache contents are a
 // function of the token history alone.
 // One block of 512 threads; num_experts <= 512, num_slots <= 8192.
-__global__ void nemo_moe_cache(const int32_t* pair_id, const int32_t* pair_slot, const int32_t* rank_lut,
+__global__ void nemo_moe_cache(const int32_t* pair_id, int32_t* pair_slot, int32_t* mb_ids, const int32_t* rank_lut,
                                int32_t* map_all, int32_t* owner, float* freq_all, int32_t* req, uint64_t* mb_done,
                                uint64_t* mb_ready, uint32_t layer, uint32_t num_experts, uint32_t pair_stride,
                                uint32_t num_slots, uint32_t promote_max, float decay, float margin, uint32_t tokens) {
@@ -1863,25 +1864,15 @@ __global__ void nemo_moe_cache(const int32_t* pair_id, const int32_t* pair_slot,
         }
     }
     __syncthreads();
-    const float any_miss = block_sum(tid < num_experts && missed[tid] != 0u ? 1.0f : 0.0f, red_v);
-    if (tid == 0u) {
-        if (any_miss > 0.0f) {
-            *reinterpret_cast<volatile uint64_t*>(mb_done) = 0ULL;
-            __threadfence_system();
-            *reinterpret_cast<volatile uint64_t*>(mb_ready) = static_cast<uint64_t>(layer + 1u) << 48;
-        } else {
-            *reinterpret_cast<volatile uint64_t*>(mb_done) = 1ULL;
-        }
-    }
     if (tid < num_experts) {
         const float f = fmaf(freq[tid], decay, static_cast<float>(cnt[tid]));
         freq[tid] = f;
         fr[tid] = f;
     }
-    __syncthreads();
-    if (promote_max == 0u || num_slots == 0u) {
-        return;
+    if (num_slots == 0u) {
+        promote_max = 0u;
     }
+    __syncthreads();
     // The missed experts by use, most used first.
     if (tid < num_experts && missed[tid] != 0u) {
         uint32_t rank = 0u;
@@ -1932,10 +1923,7 @@ __global__ void nemo_moe_cache(const int32_t* pair_id, const int32_t* pair_slot,
         }
         __syncthreads();
     }
-    if (tid != 0u) {
-        return;
-    }
-    for (uint32_t i = 0; i < promote_max; ++i) {
+    for (uint32_t i = 0; tid == 0u && i < promote_max; ++i) {
         req[2u * i] = -1;
         req[2u * i + 1u] = -1;
         const int32_t e = cand[i];
@@ -1955,11 +1943,33 @@ __global__ void nemo_moe_cache(const int32_t* pair_id, const int32_t* pair_slot,
         map_all[key] = slot + 1;
         req[2u * i] = rank_lut[e];
         req[2u * i + 1u] = slot;
+        missed[e] = 2u + static_cast<uint32_t>(slot);
+    }
+    __syncthreads();
+    for (uint32_t p = tid; p < tokens * pair_stride; p += blockDim.x) {
+        const int32_t id = pair_id[p];
+        if (id >= 0 && missed[id] >= 2u) {
+            pair_slot[p] = static_cast<int32_t>(missed[id] - 2u);
+            mb_ids[p] = -1;
+        }
+    }
+    const float left = block_sum(tid < num_experts && missed[tid] == 1u ? 1.0f : 0.0f, red_v);
+    __threadfence_system(); // each thread's own part of mb_ids
+    __syncthreads();
+    if (tid == 0u) {
+        if (left > 0.0f) {
+            *reinterpret_cast<volatile uint64_t*>(mb_done) = 0ULL;
+            __threadfence_system();
+            *reinterpret_cast<volatile uint64_t*>(mb_ready) = static_cast<uint64_t>(layer + 1u) << 48;
+        } else {
+            *reinterpret_cast<volatile uint64_t*>(mb_done) = 1ULL;
+        }
     }
 }
 
-// Copy the records nemo_moe_cache asked for into their pool slots. Grid:
-// [ceil(rec_bytes / 16 / blockDim.x), promote_max].
+// Copy the records nemo_moe_cache asked for into their pool slots. It runs beside
+// the rest of the block, which needs the SMs: few blocks, each copying 4 KiB (with
+// 256 threads) at a time. Grid: [any, promote_max].
 __global__ void nemo_exp_promote(const uint8_t* host_a, const uint8_t* host_b, uint8_t* pool, uint8_t* scratch0,
                                  uint8_t* scratch1, const int32_t* req, uint32_t split_records, uint32_t rec_bytes,
                                  uint32_t base_slots) {
@@ -1968,9 +1978,12 @@ __global__ void nemo_exp_promote(const uint8_t* host_a, const uint8_t* host_b, u
     if (rec < 0 || slot < 0) {
         return;
     }
-    copy_record_part(host_record(host_a, host_b, split_records, static_cast<uint32_t>(rec), rec_bytes),
-                     pool_record(pool, scratch0, scratch1, base_slots, static_cast<uint32_t>(slot), rec_bytes),
-                     rec_bytes);
+    const uint8_t* src = host_record(host_a, host_b, split_records, static_cast<uint32_t>(rec), rec_bytes);
+    uint8_t* dst = pool_record(pool, scratch0, scratch1, base_slots, static_cast<uint32_t>(slot), rec_bytes);
+    for (size_t w = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; w < rec_bytes / 16u;
+         w += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        reinterpret_cast<uint4*>(dst)[w] = reinterpret_cast<const uint4*>(src)[w];
+    }
 }
 
 // A chunked prompt uses the pool's slots from `first_slot` on as scratch for
@@ -2515,9 +2528,9 @@ __global__ void nemo_exp_w2_one(uint8_t* pool, uint8_t* scratch0, uint8_t* scrat
 // nemo_exp_w2_one from records with W2 by columns, reading only the columns that
 // meet a nonzero input: about one in seven, as expert_act is zero for every
 // negative value. Bit for bit as nemo_task_w2_cols in kernels/cpu/nemo_moe_cpu.c,
-// whose header gives the layout and the order of the sums. One block per pair:
-// grid [1, tokens * top_k], latent / 2 threads (a multiple of 128; hidden <= 4096,
-// latent <= 768). A quarter of the threads takes a segment, each thread 8 rows.
+// whose header gives the layout and the order of the sums. A block does 256 output
+// rows of a pair: grid [latent / 256, tokens * top_k], 128 threads; hidden <= 4096.
+// Each warp takes a segment of the columns, each thread 8 rows.
 constexpr uint32_t kColSegs = 4u;
 constexpr uint32_t kColAhead = 8u; // column pairs loaded together
 
@@ -2527,7 +2540,7 @@ __global__ void nemo_exp_w2_cols_one(uint8_t* pool, uint8_t* scratch0, uint8_t* 
     // Column pairs of a segment: {a | b << 12 | last of its block << 24, x[a] | x[b] << 16}.
     __shared__ uint2 todo[kColSegs][512];
     __shared__ uint32_t count[kColSegs];
-    __shared__ __align__(16) float sums[kColSegs][768];
+    __shared__ __align__(16) float sums[kColSegs][256];
     const uint32_t tid = threadIdx.x;
     const uint32_t pair = blockIdx.y;
     const int32_t slot = pair_slot[static_cast<size_t>(pair / top_k) * pair_stride + pair % top_k];
@@ -2540,7 +2553,7 @@ __global__ void nemo_exp_w2_cols_one(uint8_t* pool, uint8_t* scratch0, uint8_t* 
     const uint32_t seg_blocks = hidden / 32u / kColSegs;
 
     // Warp i lists segment i, a thread per block of 32 columns.
-    if (tid < kColSegs * 32u) {
+    {
         const uint32_t g = tid % 32u;
         uint16_t h[32];
         uint32_t live = 0u;
@@ -2586,9 +2599,9 @@ __global__ void nemo_exp_w2_cols_one(uint8_t* pool, uint8_t* scratch0, uint8_t* 
     }
     __syncthreads();
 
-    const uint32_t per_seg = latent / 8u;
-    const uint32_t seg = tid / per_seg;
-    const uint32_t row = (tid % per_seg) * 8u;
+    const uint32_t seg = tid / 32u;
+    const uint32_t lrow = (tid % 32u) * 8u;
+    const uint32_t row = blockIdx.x * 256u + lrow;
     const uint8_t* wr = w2 + static_cast<size_t>(seg) * seg_blocks * 32u * (latent / 2u) + row / 2u;
     const uint8_t* sr = s2 + static_cast<size_t>(seg) * seg_blocks * latent + row;
     const uint32_t n = count[seg];
@@ -2634,11 +2647,12 @@ __global__ void nemo_exp_w2_cols_one(uint8_t* pool, uint8_t* scratch0, uint8_t* 
     }
 #pragma unroll
     for (uint32_t r = 0; r < 8u; ++r) {
-        sums[seg][row + r] = acc[r];
+        sums[seg][lrow + r] = acc[r];
     }
     __syncthreads();
-    for (uint32_t r = tid; r < latent; r += blockDim.x) {
-        ypair[static_cast<size_t>(pair) * latent + r] = (sums[0][r] + sums[1][r]) + (sums[2][r] + sums[3][r]);
+    for (uint32_t r = tid; r < 256u; r += blockDim.x) {
+        ypair[static_cast<size_t>(pair) * latent + blockIdx.x * 256u + r] =
+            (sums[0][r] + sums[1][r]) + (sums[2][r] + sums[3][r]);
     }
 }
 

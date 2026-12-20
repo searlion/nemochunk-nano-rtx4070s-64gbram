@@ -444,7 +444,7 @@ def test_cache(d: Dev, rng: np.random.Generator) -> None:
     preq = d.zeros(promote_max * 8)
     pdone, pready = d.zeros(8), d.zeros(8)
     hot = [rng.choice(n_exp, size=40, replace=False) for _ in range(layers)]
-    promoted = rings = 0
+    promoted = rings = moved = 0
     for step in range(120):
         tokens = 1 + step % 2
         for layer in range(layers):
@@ -455,13 +455,20 @@ def test_cache(d: Dev, rng: np.random.Generator) -> None:
             slots = np.where(ids >= 0, state["map"][layer][np.maximum(ids, 0)] - 1, -1).astype(np.int32)
             d.drv.copy_htod(pdone.value, np.array([7], np.uint64).tobytes())
             d.drv.copy_htod(pready.value, np.array([0], np.uint64).tobytes())
-            d.run("nemo_moe_cache", 1, 512, [d.put(ids, np.int32), d.put(slots, np.int32), prank, pmap, pown, pfreq, preq, pdone, pready, u32(layer), u32(n_exp), u32(stride), u32(num_slots), u32(promote_max), f32(decay), f32(margin), u32(tokens)])
-            d.release(2)
+            pslot, pmb = d.put(slots, np.int32), d.put(np.where(slots < 0, ids, -1), np.int32)
+            d.run("nemo_moe_cache", 1, 512, [d.put(ids, np.int32), pslot, pmb, prank, pmap, pown, pfreq, preq, pdone, pready, u32(layer), u32(n_exp), u32(stride), u32(num_slots), u32(promote_max), f32(decay), f32(margin), u32(tokens)])
+            got_slot, got_mb = (d.get(p, tokens * stride, np.int32).reshape(tokens, stride) for p in (pslot, pmb))
+            d.release(3)
+            before = slots.copy()
+            want = cache_model(state, layer, ids, slots, n_exp, num_slots, promote_max, decay, margin)
+            for e, slot in want:  # the promoted experts' pairs are the GPU's from this step on
+                slots[ids == e] = slot
+            assert (got_slot == slots).all() and (got_mb == np.where((ids >= 0) & (slots < 0), ids, -1)).all(), f"pairs at step {step}"
+            moved += int((slots != before).sum())
             missing = bool(((ids >= 0) & (slots < 0)).any())
             done, ready = int(d.get(pdone, 1, np.uint64)[0]), int(d.get(pready, 1, np.uint64)[0])
             assert (done, ready) == ((0, (layer + 1) << 48) if missing else (1, 0)), f"doorbell at step {step}: done {done}, ready {ready:#x}"
             rings += missing
-            want = cache_model(state, layer, ids, slots, n_exp, num_slots, promote_max, decay, margin)
             req = d.get(preq, promote_max * 2, np.int32).reshape(promote_max, 2)
             got = [(int(r), int(s)) for r, s in req if r >= 0]
             assert got == [(int(rank[e]), s) for e, s in want], f"promotions at step {step} layer {layer}: {got} vs {want}"
@@ -469,7 +476,7 @@ def test_cache(d: Dev, rng: np.random.Generator) -> None:
         for name, ptr, dt in (("map", pmap, np.int32), ("owner", pown, np.int32), ("freq", pfreq, F32)):
             assert d.get(ptr, state[name].size, dt).tobytes() == state[name].tobytes(), f"cache table `{name}` differs at step {step}"
     full = int((state["owner"] != 0).sum())
-    ok = promoted > num_slots and full == num_slots and rings > 0
+    ok = promoted > num_slots and full == num_slots and rings > 0 and moved >= promoted
     print(f"  moe_cache: tables match the model over 120 steps ({promoted} promotions, {full}/{num_slots} slots used, {rings} worker calls) {'PASS' if ok else 'FAIL'}")
     assert ok
     # A step whose pairs are all cached marks the layer done without ringing the worker.
@@ -479,7 +486,7 @@ def test_cache(d: Dev, rng: np.random.Generator) -> None:
     slots = np.where(ids >= 0, state["map"][0][np.maximum(ids, 0)] - 1, -1).astype(np.int32)
     d.drv.copy_htod(pdone.value, np.array([0], np.uint64).tobytes())
     d.drv.copy_htod(pready.value, np.array([0], np.uint64).tobytes())
-    d.run("nemo_moe_cache", 1, 512, [d.put(ids, np.int32), d.put(slots, np.int32), prank, pmap, pown, pfreq, preq, pdone, pready, u32(0), u32(n_exp), u32(stride), u32(num_slots), u32(promote_max), f32(decay), f32(margin), u32(1)])
+    d.run("nemo_moe_cache", 1, 512, [d.put(ids, np.int32), d.put(slots, np.int32), d.put(np.full((1, stride), -1), np.int32), prank, pmap, pown, pfreq, preq, pdone, pready, u32(0), u32(n_exp), u32(stride), u32(num_slots), u32(promote_max), f32(decay), f32(margin), u32(1)])
     cache_model(state, 0, ids, slots, n_exp, num_slots, promote_max, decay, margin)
     ok = len(held) >= 3 and int(d.get(pdone, 1, np.uint64)[0]) == 1 and int(d.get(pready, 1, np.uint64)[0]) == 0
     print(f"  moe_cache: all pairs cached, worker not rung {'PASS' if ok else 'FAIL'}")
@@ -491,7 +498,7 @@ def test_cache(d: Dev, rng: np.random.Generator) -> None:
     parts = [d.put(np.full((n, rec), 0xAA, np.uint8), np.uint8) for n in (6, 512, 512)]  # 6 base slots, then 2 x 512
     req = np.array([[7, 4], [-1, -1], [2, 0], [3, 6 + 2], [8, 6 + 512 + 1]], np.int32)
     ptable = [d.put(table[:5], np.uint8), d.put(table[5:], np.uint8)]
-    d.drv.launch(MOD, "nemo_exp_promote", (-(-rec // (16 * 256)), 5, 1), (256, 1, 1), [*ptable, *parts, d.put(req, np.int32), u32(5), u32(rec), u32(6)])
+    d.drv.launch(MOD, "nemo_exp_promote", (1, 5, 1), (256, 1, 1), [*ptable, *parts, d.put(req, np.int32), u32(5), u32(rec), u32(6)])
     pool = np.concatenate([d.get(p, 6 * rec, np.uint8).reshape(6, rec) for p in parts])
     want = np.full((18, rec), 0xAA, np.uint8)
     want[[4, 0, 6 + 2, 12 + 1]] = table[[7, 2, 3, 8]]

@@ -44,11 +44,12 @@ SCORE_TOKENS = 1024  # tokens of a chunk ranked by the sparse-attention indexer 
 FETCH_BLOCKS = 56  # blocks of the copy kernel for the records a small chunk asks for
 CONV_TOKENS = 64  # kConvTokens in nemo_core.cu
 PREFETCH_TOKENS = 1024  # from this chunk size on, a layer's records are all copied, ahead of the routing
-PROMOTE_MAX = 2  # records a decode step may bring into the cache per layer
-CACHE_DECAY = 0.5 ** (1.0 / 64.0)  # use counts halve every 64 tokens
-CACHE_MARGIN = 1.0  # a record replaces a cached one only if used this much more
+PROMOTE_MAX = 2  # records a decode step may bring into the cache per layer, for itself and later ones
+PROMOTE_BLOCKS = 3  # blocks copying one of them
+CACHE_DECAY = 0.5 ** (1.0 / 32.0)  # use counts halve every 32 steps
+CACHE_MARGIN = -1e9  # a record replaces a cached one only if used this much more: always, as the step itself gains
 DRAFT_VOCAB = 65536  # tokens a guess can be: the lowest ids, which are the most frequent (95% of text)
-DRAFT_JOIN, DRAFT_NEXT = 0.35, 0.6  # a guess joins the step, and another is tried behind it, from these probabilities on
+DRAFT_JOIN, DRAFT_NEXT = 0.5, 0.7  # a guess joins the step, and another is tried behind it, from these probabilities on
 EOS = 2  # </s>
 
 
@@ -623,7 +624,7 @@ def build_manifest(
         mb.add_op(
             "moe_cache",
             {
-                "params": [f"in {iv}", f"in {iv}", f"in {iv}", f"inout {iv}", f"inout {iv}", f"inout {fl}", f"out {iv}", f"out {mb_u}", f"out {mb_u}", "u32", "u32", "u32", "u32", "u32", "f32", "f32", "u32"],
+                "params": [f"in {iv}", f"inout {iv}", f"inout {mb_i}", f"in {iv}", f"inout {iv}", f"inout {iv}", f"inout {fl}", f"out {iv}", f"out {mb_u}", f"out {mb_u}", "u32", "u32", "u32", "u32", "u32", "f32", "f32", "u32"],
                 "impl": {"launches": [launch("nemo_moe_cache", 1, 512)]},
             },
         )
@@ -641,13 +642,13 @@ def build_manifest(
             )
             row_ops["exp_w2_one"] = (
                 [f"in {u8v}", f"in {u8v}", f"in {u8v}", f"in {iv}", f"in {bf}", f"out {fl}", "u32", "u32", "u32", "u32", "u32", "u32"],
-                lambda n: launch("nemo_exp_w2_cols_one", [1, n * top_k, 1], latent // 2) if expert_cols else launch("nemo_exp_w2_one", [latent // EXP_ROWS, n * top_k, 1], 512),
+                lambda n: launch("nemo_exp_w2_cols_one", [latent // 256, n * top_k, 1], 128) if expert_cols else launch("nemo_exp_w2_one", [latent // EXP_ROWS, n * top_k, 1], 512),
             )
             mb.add_op(
                 "exp_promote",
                 {
                     "params": [f"in {u8h}", f"in {u8h}", f"inout {u8v}", f"inout {u8v}", f"inout {u8v}", f"in {iv}", "u32", "u32", "u32"],
-                    "impl": {"launches": [launch("nemo_exp_promote", [-(-rec_bytes // (16 * 256)), PROMOTE_MAX, 1], 256)]},
+                    "impl": {"launches": [launch("nemo_exp_promote", [PROMOTE_BLOCKS, PROMOTE_MAX, 1], 256)]},
                 },
             )
 
@@ -810,6 +811,9 @@ def build_manifest(
             em.call(f"{label}.unpack", op, [buf(w), buf(f"{w}.e"), buf("w_scratch"), u32(words), u32(em.q8[w])])
         em.call(label, "gemm_f32" if f32_out else "gemm", [x, buf("w_scratch" if w in em.q8 else w), dst, n_rows(), u32(n), u32(k)])
 
+    def pool_parts() -> list[dict[str, Any]]:
+        return [buf("exp.pool")] + [buf(f"exp.scratch{r}" if r < regions else "exp.pool") for r in range(2)]
+
     def route_step(tag: str, moe_slot: int, rbias: str) -> str:
         """Route a step's tokens and ring the CPU worker for the pairs the cache does not hold; the
         GPU does the rest of the block, its own pairs included, while the worker runs."""
@@ -821,20 +825,23 @@ def build_manifest(
         em.call(
             f"{tag}.publish",
             "moe_cache",
-            [buf("pair_id"), buf("pair_slot"), buf("exp.rank" if pool_slots else "pair_id"), buf("exp.map"), buf("exp.owner"), buf("exp.freq"), buf("exp_req"), buf("mb.done"), buf("mb.ready"), u32(moe_slot), u32(n_exp), u32(PAIR_STRIDE), u32(pool_slots), u32(PROMOTE_MAX if pool_slots else 0), f32(CACHE_DECAY), f32(CACHE_MARGIN), u32(rows_max)],
+            [buf("pair_id"), buf("pair_slot"), buf("mb.ids"), buf("exp.rank" if pool_slots else "pair_id"), buf("exp.map"), buf("exp.owner"), buf("exp.freq"), buf("exp_req"), buf("mb.done"), buf("mb.ready"), u32(moe_slot), u32(n_exp), u32(PAIR_STRIDE), u32(pool_slots), u32(PROMOTE_MAX if pool_slots else 0), f32(CACHE_DECAY), f32(CACHE_MARGIN), u32(rows_max)],
             triggers_worker="moe_worker",
             bypass_signals=["mb.done"],
         )
-        return quantise(f"{tag}.latent_quant", "moe_latent", "moe_latent_q", latent) if pool_slots else ""
+        if not pool_slots:
+            return ""
+        host_a, host_b, first = slot_bufs[moe_slot]
+        em.call(f"{tag}.promote", "exp_promote", [buf(host_a), buf(host_b), *pool_parts(), buf("exp_req"), u32(first), u32(rec_bytes), u32(base_slots)], lane=1, after=[len(em.calls) - 1])
+        return quantise(f"{tag}.latent_quant", "moe_latent", "moe_latent_q", latent)
 
     def experts_step(tag: str, moe_slot: int, xq: str, rnorm: str) -> None:
-        """The cached pairs on the GPU, the records to bring in, then both sides' outputs summed."""
+        """The cached pairs on the GPU, then both sides' outputs summed."""
         if pool_slots:
-            pool = [buf("exp.pool")] + [buf(f"exp.scratch{r}" if r < regions else "exp.pool") for r in range(2)]
-            host_a, host_b, first = slot_bufs[moe_slot]
-            em.call(f"{tag}.exp_w1", rop("exp_w1_one"), [*pool, buf("pair_slot"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(q_mode), u32(rec_bytes), u32(PAIR_STRIDE), u32(base_slots)])
+            pool = pool_parts()
+            copied = max(i for i, c in enumerate(em.calls) if c["op"] == "exp_promote")  # on a side lane
+            em.call(f"{tag}.exp_w1", rop("exp_w1_one"), [*pool, buf("pair_slot"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(q_mode), u32(rec_bytes), u32(PAIR_STRIDE), u32(base_slots)], after=[copied])
             em.call(f"{tag}.exp_w2", rop("exp_w2_one"), [*pool, buf("pair_slot"), buf("exp_hid"), buf("exp_ypair"), u32(latent), u32(ehid), u32(top_k), u32(rec_bytes), u32(PAIR_STRIDE), u32(base_slots)])
-            em.call(f"{tag}.promote", "exp_promote", [buf(host_a), buf(host_b), *pool, buf("exp_req"), u32(first), u32(rec_bytes), u32(base_slots)])
         em.call(f"{tag}.wait_cpu", "moe_wait", [buf("mb.done")])
         em.call(
             f"{tag}.exp_sum",
