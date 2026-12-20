@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kern-edge-template"
+name = "kern-edge-nemochonk-nano"
 version = "0.1.0"
-description = "Template repository for kern-edge model packages"
+description = "kern-edge model package for NemoChonk-Nano-95B-A7B on a 12 GiB GPU and 64 GiB of RAM"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
@@ -15,6 +15,13 @@ dependencies = [
     "pytest>=8.0",
     "jsonschema>=4.19",
     "pyyaml>=6.0",
+]
+
+# Lint tools for `scripts/check.py --strict-lint`; installed by `uv sync`.
+[dependency-groups]
+dev = [
+    "clang-format>=23.1,<24",
+    "clang-tidy>=23.1,<24",
 ]
 
 [tool.uv]

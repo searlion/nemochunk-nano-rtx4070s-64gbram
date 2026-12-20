@@ -13,8 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install clang-format and clang-tidy
-        run: sudo apt-get update && sudo apt-get install -y clang-format clang-tidy
+      - name: Install clang-format and clang-tidy (the versions the sources are formatted with)
+        run: python3 -m pip install "clang-format==23.1.8" "clang-tidy==23.1.7"
       - name: Locate or provision ABI v1 header for standalone CI
         run: |
           if [ -f "../kern-edge/include/kern_edge_cpu_abi.h" ]; then
