@@ -355,6 +355,28 @@ __device__ __forceinline__ void exp_w2_block(const uint8_t* rec, const uint16_t*
     __syncthreads();
 }
 
+// ---- dense weights stored as one byte each ------------------------------
+//
+// W[r][c] = value(code[r][c]) * 2^(exp[r][c / 32] - 127), exp 0 meaning a zero
+// block. `value` is an E4M3 number (mode 0: the layers the reference serves in
+// FP8, exactly) or a signed 8-bit integer (mode 1). Either way a weight has at
+// most 7 significant bits, so its BF16 form is exact too.
+
+__device__ __forceinline__ float q8_value(uint32_t code, uint32_t mode) {
+    if (mode != 0u) {
+        return static_cast<float>(static_cast<int>(static_cast<int8_t>(code)));
+    }
+    const uint32_t e = (code >> 3) & 15u;
+    const uint32_t m = code & 7u;
+    // Normal: (8 + m) * 2^(e - 10); subnormal: m * 2^-9.
+    const float mag = e != 0u ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : static_cast<float>(m) * 0x1p-9f;
+    return (code & 128u) != 0u ? -mag : mag;
+}
+
+__device__ __forceinline__ float q8_scale(uint32_t exp_code) {
+    return __uint_as_float(exp_code << 23);
+}
+
 // Sum over the block of one float per thread. blockDim.x must be a power of two <= 1024.
 __device__ float block_sum(float v, float* smem) {
     const uint32_t tid = threadIdx.x;
@@ -1484,6 +1506,85 @@ __global__ void nemo_exp_w2(const uint8_t* pool, const int32_t* order, const int
         }
         exp_w2_block<kGroup>(pool + static_cast<size_t>(b[0]) * rec_bytes, hid, ypair, pair, latent, hidden, hs);
     }
+}
+
+// y = W x for one-byte weights (see q8_value): W is [n, k], k a multiple of 32
+// and at most 8192, rows 8-byte aligned. flags bit 0: integer codes; bit 1: y is
+// F32, else BF16. A warp per row; each thread takes 8 neighbouring weights of
+// every 256, sums them in column order, scales the sum, and adds it to its own
+// total; the row's 32 totals are then added pairwise. The order is fixed.
+// Grid: ceil(n / 8); 256 threads.
+__global__ void nemo_q8_gemv(const uint8_t* codes, const uint8_t* exps, const uint16_t* x, void* y, uint32_t n,
+                             uint32_t k, uint32_t flags) {
+    __shared__ float xs[8192];
+    __shared__ float lut[256];
+    for (uint32_t c = threadIdx.x; c < k; c += blockDim.x) {
+        xs[c] = bf2f(x[c]);
+    }
+    lut[threadIdx.x] = q8_value(threadIdx.x, flags & 1u);
+    __syncthreads();
+    const uint32_t row = blockIdx.x * 8u + threadIdx.x / 32u;
+    const uint32_t lane = threadIdx.x % 32u;
+    if (row >= n) {
+        return;
+    }
+    const uint64_t* cw = reinterpret_cast<const uint64_t*>(codes + static_cast<size_t>(row) * k);
+    const uint8_t* er = exps + static_cast<size_t>(row) * (k / 32u);
+    const uint32_t words = k / 8u;
+    float acc = 0.0f;
+    // The next round's weights are loaded before this round's arithmetic.
+    uint64_t vnext = lane < words ? cw[lane] : 0u;
+    uint32_t enext = lane < words ? er[lane / 4u] : 0u;
+    for (uint32_t w = lane; w < words; w += 32u) {
+        const uint64_t v = vnext;
+        const float s = q8_scale(enext);
+        if (w + 32u < words) {
+            vnext = cw[w + 32u];
+            enext = er[(w + 32u) / 4u];
+        }
+        const float* xw = xs + w * 8u;
+        float part = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            part = fmaf(lut[static_cast<uint32_t>(v >> (8u * i)) & 255u], xw[i], part);
+        }
+        acc = fmaf(part, s, acc);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, o));
+    }
+    if (lane == 0u) {
+        if ((flags & 2u) != 0u) {
+            static_cast<float*>(y)[row] = acc;
+        } else {
+            static_cast<uint16_t*>(y)[row] = f2bf(acc);
+        }
+    }
+}
+
+// out = the BF16 form of one-byte weights, exactly: `words` groups of 8 weights
+// of a matrix whose rows are multiples of 32 long. flags bit 0 as nemo_q8_gemv.
+// Grid: ceil(words / 256); 256 threads.
+__global__ void nemo_q8_unpack(const uint8_t* codes, const uint8_t* exps, uint16_t* out, uint32_t words,
+                               uint32_t flags) {
+    const uint32_t w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= words) {
+        return;
+    }
+    const uint64_t v = reinterpret_cast<const uint64_t*>(codes)[w];
+    const float s = q8_scale(exps[w / 4u]);
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const float a = __fmul_rn(q8_value(static_cast<uint32_t>(v >> (8u * i)) & 255u, flags & 1u), s);
+        const float b = __fmul_rn(q8_value(static_cast<uint32_t>(v >> (8u * i + 32u)) & 255u, flags & 1u), s);
+        lo |= static_cast<uint64_t>(f2bf(a)) << (16u * i);
+        hi |= static_cast<uint64_t>(f2bf(b)) << (16u * i);
+    }
+    uint64_t* o = reinterpret_cast<uint64_t*>(out) + static_cast<size_t>(w) * 2u;
+    o[0] = lo;
+    o[1] = hi;
 }
 
 // The two halves for the cached pairs of a decode step, one pair per block row:

@@ -108,7 +108,7 @@ entries = [
     "nemo_exp_w1_one",
     "nemo_exp_w2_one",
     "nemo_exp_sum",
-    "nemo_exp_sum_mix",
+    "nemo_exp_sum_mix", "nemo_q8_gemv", "nemo_q8_unpack",
     "nemo_gather_last",
 ]
-sha256 = { sm_89 = "7c1223f44ea6fbe4a820dc5cf03945ebb8ff5ff9a37f6db8d036018f4ee15e21" }
+sha256 = { sm_89 = "ef0be263a72fa5d0d92377ca436fe0dd338b012c26814650181e1bc63f4ae732" }

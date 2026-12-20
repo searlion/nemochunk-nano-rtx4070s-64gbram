@@ -468,6 +468,38 @@ def test_cache(d: Dev, rng: np.random.Generator) -> None:
     assert ok and int((state["map"] != 0).sum()) == first
 
 
+def test_q8(d: Dev, rng: np.random.Generator) -> None:
+    """Products and BF16 unpacking of weights stored one byte a value, against scripts/quantise_dense.py."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import quantise_dense as q8
+
+    for kind in ("e4m3", "int8"):
+        flag = 1 if kind == "int8" else 0
+        for n, k in ((37, 768), (16, 3072), (9, 4096), (8, 96), (11, 8192)):
+            codes = rng.integers(0, 256, size=(n, k), dtype=np.uint8)
+            if kind == "e4m3":
+                codes[(codes & 0x7F) == 0x7F] = 0  # NaN codes do not occur
+            exps = rng.integers(112, 124, size=(n, k // 32), dtype=np.uint8)
+            exps[0, 0] = 0  # a zero block
+            w = q8.decode(codes, exps, kind).astype(np.float64)
+            x = bf(rng, k)
+            want = w @ x.astype(np.float64)
+            pc, pe, px = d.put(codes, np.uint8), d.put(exps, np.uint8), d.put(x, BF16)
+            py = d.zeros(n * 4)
+            d.run("nemo_q8_gemv", -(-n // 8), 256, [pc, pe, px, py, u32(n), u32(k), u32(flag | 2)])
+            close_f32(f"q8_gemv {kind} [{n}, {k}] f32", d.get(py, n, F32), want, tol=2e-5)
+            d.run("nemo_q8_gemv", -(-n // 8), 256, [pc, pe, px, py, u32(n), u32(k), u32(flag)])
+            close_bf16(f"q8_gemv {kind} [{n}, {k}] bf16", d.get(py, n, BF16), r16(want.astype(F32)))
+            pout = d.zeros(n * k * 2)
+            words = n * k // 8
+            d.run("nemo_q8_unpack", -(-words // 256), 256, [pc, pe, pout, u32(words), u32(flag)])
+            got = d.get(pout, n * k, BF16).astype(np.float64).reshape(n, k)
+            ok = np.array_equal(got, w)
+            print(f"  q8_unpack {kind} [{n}, {k}] is the exact BF16 form: {'PASS' if ok else 'FAIL'}")
+            assert ok
+            d.release(5)
+
+
 def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
     """Chunk routing and the GPU routed experts against the CPU kernel's NumPy reference."""
     n_exp, top_k, stride, scale = 512, 10, 16, 3.16
@@ -572,7 +604,7 @@ def main() -> int:
     rng = np.random.default_rng(2026)
     with CudaDriver(args.gpu) as drv:
         drv.load_cubin(MOD, Path(cubin))
-        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_index, test_moe, test_cache, test_gpu_experts):
+        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_index, test_moe, test_cache, test_q8, test_gpu_experts):
             print(f"L0 {test.__name__}:")
             dev = Dev(drv)
             try:

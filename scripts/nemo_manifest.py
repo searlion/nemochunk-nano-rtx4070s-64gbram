@@ -112,10 +112,12 @@ def expert_buffers(tensors: dict[str, dict[str, Any]], layer: int, num_experts: 
 class Emitter:
     """Collects manifest sections and the decode call list."""
 
-    def __init__(self, mb: Any, tensors: dict[str, dict[str, Any]], fp8_weights: bool) -> None:
+    def __init__(self, mb: Any, tensors: dict[str, dict[str, Any]], fp8_weights: bool, dense_q8: str = "off") -> None:
         self.mb = mb
         self.tensors = tensors
         self.fp8_weights = fp8_weights
+        self.dense_q8 = dense_q8
+        self.q8: dict[str, int] = {}  # weight stored one byte a value -> 0 (E4M3 codes) or 1 (integers)
         self.calls: list[dict[str, Any]] = []
         self.weights: set[str] = set()
         self.act_ops: set[int] = set()
@@ -146,6 +148,34 @@ class Emitter:
             self.mb.add_op(op, {"params": ["inout buffer<bf16>@vram", "in buffer<f32>@vram", "u32"], "impl": {"launches": [module_launch("nemo_fp8_round_w", -(-nblk // 256), 256)]}})
             self.round_ops.add(nblk)
         self.derive_calls.append({"label": f"round.{name}", "op": op, "args": [{"buf": name}, {"buf": scale}, {"u32": nblk}]})
+        return name
+
+    def dense(self, name: str, shape: list[int], stems: list[str], fp8: bool = False) -> str:
+        """The weight of a matrix product: `stems` are checkpoint names without `.weight`.
+
+        `fp8`: the reference serves it in FP8 (see fp8_weight). With `dense_q8`
+        it is stored as one byte a value plus one exponent byte per row per 32
+        inputs, from the tensors scripts/quantise_dense.py writes: the FP8 ones
+        exactly ("fp8"), the others as 8-bit integers too ("all").
+        """
+        if name in self.weights:
+            return name
+        rows, cols = shape
+        packed = self.dense_q8 == "all" or (self.dense_q8 == "fp8" and fp8 and self.fp8_weights)
+        if not packed or cols % 32 or cols > 8192:
+            return self.fp8_weight(name, shape, stems) if fp8 else self.weight(name, "bf16", shape, [f"{s}.weight" for s in stems])
+        kind = "e4m3" if fp8 and self.fp8_weights else "int8"
+        for s in stems:
+            if f"{s}.weight" not in self.tensors:
+                raise SystemExit(f"Checkpoint lacks `{s}.weight` (needed by `{name}`).")
+        base = f"q8:{kind}:{'|'.join(stems)}"
+        for buf_name, tensor, buf_shape in ((name, f"{base}:codes", [rows, cols]), (f"{name}.e", f"{base}:exps", [rows, cols // 32])):
+            meta = self.tensors.get(tensor)  # absent until quantise_dense.py has run on this manifest
+            if meta is not None and (meta["dtype"] != "U8" or list(meta["shape"]) != buf_shape):
+                raise SystemExit(f"`{tensor}` is {meta['dtype']} {meta['shape']}, `{buf_name}` expects U8 {buf_shape}: rerun scripts/quantise_dense.py.")
+            self.mb.add_buffer(buf_name, {"arena": "vram", "dtype": "u8", "shape": buf_shape, "kind": "weight", "bind": [tensor]})
+        self.weights.add(name)
+        self.q8[name] = 0 if kind == "e4m3" else 1
         return name
 
     def weight(self, name: str, dtype: str, shape: list[int], bind: list[str], arena: str = "vram") -> str:
@@ -207,6 +237,7 @@ def build_manifest(
     max_tokens: int = 1,
     dsa_topk: int | None = None,
     cache_slots: int = 0,
+    dense_q8: str = "off",
 ) -> dict[str, Any]:
     mods = build_index.get("modules", {})
     for req in ("nemo_core", "nemo_moe_cpu"):
@@ -296,7 +327,9 @@ def build_manifest(
         m = mods[name]
         mb.add_module(name, {"target": m["target"], "source": m["artifact_filename"], "sha256": m["sha256"]})
 
-    em = Emitter(mb, tensors, fp8_weights)
+    if dense_q8 not in ("off", "fp8", "all"):
+        raise SystemExit(f"dense_q8 must be off, fp8 or all, not `{dense_q8}`.")
+    em = Emitter(mb, tensors, fp8_weights, dense_q8)
 
     def work(name: str, dtype: str, shape: list[Any], **extra: Any) -> str:
         mb.add_buffer(name, {"arena": "vram", "dtype": dtype, "shape": shape, "kind": "workspace", **extra})
@@ -615,11 +648,39 @@ def build_manifest(
             [buf("streams"), buf(update), buf(update2 or update), buf(conn, 2 * nres), buf(conn, 4 * nres), {"constant": "DIM"}, u32(nres), f32(max_forget), u32(1 if update2 else 0), {"var": "tokens"}],
         )
 
+    u8v = "buffer<u8>@vram"
+    q8_ops: set[str] = set()
+    chunked = False  # emitting the chunk program: products are GEMMs over many tokens
+    scratch_elems = 0  # the largest weight a chunk unpacks
+
+    def q8_gemv(label: str, x: dict[str, Any], w: str, out: dict[str, Any], n: int, k: int, f32_out: bool) -> None:
+        """One token's product straight from the one-byte weights."""
+        op = f"q8_gemv_{n}{'_f32' if f32_out else ''}"
+        if op not in q8_ops:
+            mb.add_op(op, {"params": [f"in {u8v}", f"in {u8v}", f"in {bf}", f"out {fl if f32_out else bf}", "u32", "u32", "u32"], "impl": {"launches": [launch("nemo_q8_gemv", -(-n // 8), 256)]}})
+            q8_ops.add(op)
+        em.call(label, op, [buf(w), buf(f"{w}.e"), x, out, u32(n), u32(k), u32(em.q8[w] | (2 if f32_out else 0))])
+
     def gemm(label: str, x: dict[str, Any], w: str, out: str, n: int, k: int, f32_out: bool = False) -> None:
-        em.call(label, "gemm_f32" if f32_out else "gemm", [x, buf(w), buf(out), {"var": "tokens"}, u32(n), u32(k)])
+        if w in em.q8 and not chunked:
+            q8_gemv(label, x, w, buf(out), n, k, f32_out)
+            return
+        if w in em.q8:
+            # cuBLASLt wants BF16: the weights' exact BF16 form goes to a scratch buffer first.
+            nonlocal scratch_elems
+            scratch_elems = max(scratch_elems, n * k)
+            words = n * k // 8
+            op = f"q8_unpack_{words}"
+            if op not in q8_ops:
+                mb.add_op(op, {"params": [f"in {u8v}", f"in {u8v}", f"out {bf}", "u32", "u32"], "impl": {"launches": [launch("nemo_q8_unpack", -(-words // 256), 256)]}})
+                q8_ops.add(op)
+            em.call(f"{label}.unpack", op, [buf(w), buf(f"{w}.e"), buf("w_scratch"), u32(words), u32(em.q8[w])])
+        em.call(label, "gemm_f32" if f32_out else "gemm", [x, buf("w_scratch" if w in em.q8 else w), buf(out), {"var": "tokens"}, u32(n), u32(k)])
 
     def emit_program(gpu_experts: bool) -> list[dict[str, Any]]:
         """The forward pass over a chunk; routed experts on the GPU or on the CPU worker."""
+        nonlocal chunked
+        chunked = gpu_experts
         em.calls = []
         scratch = (pool_slots - SCRATCH_SLOTS) * rec_bytes  # where a chunk's records go in the pool
         if gpu_experts and moe_blocks:
@@ -642,8 +703,8 @@ def build_manifest(
                 slog = em.weight(f"w.{tag}.slog", "bf16", [nres], [f"{pre}.shortcut_moe_reader.read_logit"])
                 snorm = em.weight(f"w.{tag}.snorm", "bf16", [dim], [f"{pre}.shortcut_moe_pre_norm.weight"])
                 read(f"{tag}.read_shortcut", buf(slog), snorm, "x_sc")
-                gate = em.weight(f"w.{tag}.gate", "bf16", [n_exp, dim], [f"{pre}.gate.weight"])
-                down = em.weight(f"w.{tag}.down", "bf16", [latent, dim], [f"{pre}.routed_expert_down_proj.weight"])
+                gate = em.dense(f"w.{tag}.gate", [n_exp, dim], [f"{pre}.gate"])
+                down = em.dense(f"w.{tag}.down", [latent, dim], [f"{pre}.routed_expert_down_proj"])
                 rbias = em.weight(f"w.{tag}.rbias", "f32", [n_exp], [f"{pre}.router_biases"])
                 gemm(f"{tag}.router", buf("x_sc"), gate, "router_logits", n_exp, dim, f32_out=True)
                 gemm(f"{tag}.down_proj", buf("x_sc"), down, "moe_latent", latent, dim)
@@ -683,12 +744,12 @@ def build_manifest(
             if blk["mixer"] == "gdp":
                 gi = gdp_blocks.index(blk)
                 a = f"{pre}.attention"
-                wqkvg = em.weight(f"w.{tag}.qkvg", "bf16", [cdim + gate_dim, dim], [f"{a}.wq.weight", f"{a}.wk.weight", f"{a}.wv.weight", f"{a}.wo_gate.weight"])
-                wdb = em.weight(f"w.{tag}.db", "bf16", [vh * (1 + nh), dim], [f"{a}.w_decay.weight", f"{a}.w_beta.weight"])
+                wqkvg = em.dense(f"w.{tag}.qkvg", [cdim + gate_dim, dim], [f"{a}.wq", f"{a}.wk", f"{a}.wv", f"{a}.wo_gate"])
+                wdb = em.dense(f"w.{tag}.db", [vh * (1 + nh), dim], [f"{a}.w_decay", f"{a}.w_beta"])
                 wconv = em.weight(f"w.{tag}.conv", "bf16", [cdim, 4], [f"{a}.q_conv1d.weight", f"{a}.k_conv1d.weight", f"{a}.v_conv1d.weight"])
                 wdecay = em.weight(f"w.{tag}.decay", "bf16", [2 * vh], [f"{a}.decay.A_log", f"{a}.decay.dt_bias"])
                 wonorm = em.weight(f"w.{tag}.onorm", "bf16", [gate_dim], [f"{a}.o_norm.weight"])
-                wo = em.weight(f"w.{tag}.wo", "bf16", [dim, gate_dim], [f"{a}.wo.weight"])
+                wo = em.dense(f"w.{tag}.wo", [dim, gate_dim], [f"{a}.wo"])
                 gemm(f"{tag}.qkvg", buf("x_mix"), wqkvg, "gdp_qkvg", cdim + gate_dim, dim)
                 gemm(f"{tag}.decay_beta", buf("x_mix"), wdb, "gdp_db", vh * (1 + nh), dim)
                 em.call(f"{tag}.conv", "gdp_conv", [buf("gdp_qkvg"), buf("st.gdp_conv", gi * 3 * cdim * 2), buf(wconv), buf("gdp_conv"), u32(cdim), u32(cdim + gate_dim), cu])
@@ -702,8 +763,8 @@ def build_manifest(
                 di = dsa_blocks.index(blk)
                 a = f"{pre}.attention"
                 kvw = dsa_q + 2 * head_dim
-                wqkv = em.fp8_weight(f"w.{tag}.qkv", [kvw, dim], [f"{a}.wq", f"{a}.wk", f"{a}.wv"])
-                wo = em.fp8_weight(f"w.{tag}.wo", [dim, dsa_q], [f"{a}.wo"])
+                wqkv = em.dense(f"w.{tag}.qkv", [kvw, dim], [f"{a}.wq", f"{a}.wk", f"{a}.wv"], fp8=True)
+                wo = em.dense(f"w.{tag}.wo", [dim, dsa_q], [f"{a}.wo"], fp8=True)
                 xin = quantise(f"{tag}.quant_in", "x_mix", "x_q", dim)
                 gemm(f"{tag}.qkv", buf(xin), wqkv, "dsa_qkv", kvw, dim)
                 kv_off = di * max_context * head_dim * 2
@@ -712,8 +773,8 @@ def build_manifest(
                     # The indexer ranks every cached token for this one; its key and head
                     # weights come from the unquantised input, its query from a LayerNorm of it.
                     i = f"{a}.indexer"
-                    wiq = em.fp8_weight(f"w.{tag}.iq", [iheads * ihd, dim], [f"{i}.wq_b"])
-                    wikw = em.weight(f"w.{tag}.ikw", "bf16", [ihd + iheads, dim], [f"{i}.wk.weight", f"{i}.weights_proj.weight"])
+                    wiq = em.dense(f"w.{tag}.iq", [iheads * ihd, dim], [f"{i}.wq_b"], fp8=True)
+                    wikw = em.dense(f"w.{tag}.ikw", [ihd + iheads, dim], [f"{i}.wk", f"{i}.weights_proj"])
                     wiknorm = em.weight(f"w.{tag}.iknorm", "bf16", [2 * ihd], [f"{i}.k_norm.weight", f"{i}.k_norm.bias"])
                     wiqnorm = em.weight(f"w.{tag}.iqnorm", "bf16", [2 * dim], [f"{i}.q_input_norm.weight", f"{i}.q_input_norm.bias"])
                     i_off = di * max_context * ihd * 2
@@ -744,18 +805,18 @@ def build_manifest(
             fnorm = em.weight(f"w.{tag}.fnorm", "bf16", [dim], [f"{fpre}.ffn_norm.weight"])
             read(f"{tag}.read_ffn", buf(fconn), fnorm, "x_ffn")
             if blk["ffn"] == "dense":
-                w1 = em.fp8_weight(f"w.{tag}.w1", [dense_hidden, dim], [f"{fpre}.ffn.ffn.w1"])
-                w2 = em.fp8_weight(f"w.{tag}.w2", [dim, dense_hidden], [f"{fpre}.ffn.ffn.w2"])
+                w1 = em.dense(f"w.{tag}.w1", [dense_hidden, dim], [f"{fpre}.ffn.ffn.w1"], fp8=True)
+                w2 = em.dense(f"w.{tag}.w2", [dim, dense_hidden], [f"{fpre}.ffn.ffn.w2"], fp8=True)
                 xin = quantise(f"{tag}.ffn_quant_in", "x_ffn", "x_q", dim)
                 gemm(f"{tag}.ffn_w1", buf(xin), w1, "ffn_h", dense_hidden, dim)
                 hq = quantise(f"{tag}.ffn_act", "ffn_h", "ffn_hq", dense_hidden, act=True)
                 gemm(f"{tag}.ffn_w2", buf(hq), w2, "ffn_out", dim, dense_hidden)
                 write(f"{tag}.write_ffn", fconn, "ffn_out")
             else:
-                w1 = em.fp8_weight(f"w.{tag}.sw1", [shared_hidden, dim], [f"{fpre}.shared_experts.w1"])
-                w2 = em.fp8_weight(f"w.{tag}.sw2", [dim, shared_hidden], [f"{fpre}.shared_experts.w2"])
+                w1 = em.dense(f"w.{tag}.sw1", [shared_hidden, dim], [f"{fpre}.shared_experts.w1"], fp8=True)
+                w2 = em.dense(f"w.{tag}.sw2", [dim, shared_hidden], [f"{fpre}.shared_experts.w2"], fp8=True)
                 rnorm = em.weight(f"w.{tag}.rnorm", "bf16", [latent], [f"{fpre}.routed_expert_norm.weight"])
-                up = em.weight(f"w.{tag}.up", "bf16", [dim, latent], [f"{fpre}.routed_expert_up_proj.weight"])
+                up = em.dense(f"w.{tag}.up", [dim, latent], [f"{fpre}.routed_expert_up_proj"])
                 xin = quantise(f"{tag}.shared_quant_in", "x_ffn", "x_q", dim)
                 gemm(f"{tag}.shared_w1", buf(xin), w1, "ffn_h", shared_hidden, dim)
                 hq = quantise(f"{tag}.shared_act", "ffn_h", "ffn_hq", shared_hidden, act=True)
@@ -788,16 +849,21 @@ def build_manifest(
 
         wread = em.weight("w.readout", "bf16", [nres], ["wide_residual_readout.read_logit"])
         wnorm = em.weight("w.norm", "bf16", [dim], ["norm.weight"])
-        whead = em.weight("w.head", "bf16", [vocab, dim], ["output.weight"])
+        whead = em.dense("w.head", [vocab, dim], ["output"])
         read("readout", buf(wread), wnorm, "hidden")
         # Only the last real token's logits are wanted.
         em.call("last", "gather_last", [buf("hidden"), buf("hidden_last"), {"constant": "DIM"}, cu])
-        em.call("lm_head", "gemm_f32", [buf("hidden_last"), buf(whead), buf("logits"), u32(1), {"constant": "VOCAB"}, {"constant": "DIM"}])
+        if whead in em.q8:
+            q8_gemv("lm_head", buf("hidden_last"), whead, buf("logits"), vocab, dim, True)
+        else:
+            em.call("lm_head", "gemm_f32", [buf("hidden_last"), buf(whead), buf("logits"), u32(1), {"constant": "VOCAB"}, {"constant": "DIM"}])
         return em.calls
 
     decode_calls = emit_program(gpu_experts=False)
     prefill_calls = emit_program(gpu_experts=True) if gpu_prefill else None
 
+    if scratch_elems:
+        work("w_scratch", "bf16", [scratch_elems])
     if em.derive_calls:
         mb.add_program("derive", {"derive": True, "calls": em.derive_calls})
     init_calls: list[dict[str, Any]] = []

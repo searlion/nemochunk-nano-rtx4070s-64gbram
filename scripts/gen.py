@@ -1464,10 +1464,12 @@ def main(argv: list[str] | None = None) -> None:
         if not params_path.is_file():
             params_path = ROOT / "checkpoint-meta" / "params.json"
         num_blocks = args.num_layers if args.num_layers is not None else profile_cfg.get("num_blocks")
+        dense_q8 = str(profile_cfg.get("dense_q8", "off"))
         manifest = build_manifest(
             # Full-depth profiles share one manifest model name, and with it one `.kew`
             # weight cache; reduced-depth bring-up profiles keep a suffix.
-            ManifestBuilder(model_cfg["model"]["name"] + (f"-{args.profile}" if num_blocks else "")),
+            # One-byte dense weights are other tensors: such profiles have a cache of their own.
+            ManifestBuilder(model_cfg["model"]["name"] + (f"-{args.profile}" if num_blocks else "") + (f"-q8{dense_q8}" if dense_q8 != "off" and not num_blocks else "")),
             params=json.loads(params_path.read_text(encoding="utf-8")),
             tensors=read_headers(checkpoint),
             build_index=build_index,
@@ -1480,6 +1482,7 @@ def main(argv: list[str] | None = None) -> None:
             max_tokens=int(profile_cfg.get("max_tokens", 1)),
             dsa_topk=int(profile_cfg["dsa_topk"]) if "dsa_topk" in profile_cfg else None,
             cache_slots=int(profile_cfg.get("expert_cache_slots", 0)),
+            dense_q8=dense_q8,
         )
     else:
         manifest = generate_starter_manifest(

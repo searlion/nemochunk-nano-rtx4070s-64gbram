@@ -116,3 +116,26 @@ serve_max_context = 32768
 kv_mode = "direct"
 workload = "workloads/chat.toml"
 guard = "workloads/slice_guard.toml"
+
+[profiles.block0_agent_q8]
+description = "block0_agent with every dense matrix stored one byte a value (dense_q8 = all), against the oracle"
+num_blocks = 5
+topology = "uva"
+max_tokens = 16
+serve_max_context = 256
+dsa_topk = 8
+dense_q8 = "all"
+kv_mode = "direct"
+workload = "workloads/slice_guard.toml"
+guard = "workloads/slice_guard.toml"
+
+[profiles.agent_q8]
+description = "agent with one-byte dense weights (exact for the FP8 layers, 8-bit integers for the BF16 ones): half the dense bandwidth, a larger expert cache, 4096-token chunks"
+topology = "uva"
+max_tokens = 4096
+serve_max_context = 32768
+expert_cache_slots = 1280     # prefill chunks borrow the last 512
+dense_q8 = "all"
+kv_mode = "direct"
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"
