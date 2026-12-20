@@ -15,6 +15,7 @@ Full figures: [results/2026-12-21-speculation-and-tensor-cores.md](../results/20
 | Question about a 25,713-token log | 17.7 s | 15.0 s |
 | Question about a 100,071-token log | 65.0 s | 50.0 s |
 | Question about a 251,486-token log | 184.1 s | 139.4 s (`agent_q8_256k`) |
+| The same length, answer at 10% and at 50% of the log | 227.0 s (first request) and 183.0 s | 139.3 s and 139.3 s |
 | Five-turn agent task with tool calls | 25.1 s | 18.7 s |
 | GSM8K, first 200 questions | 195/200 in 1,004 s | 193/200 in 980 s (exact-weights `agent`: 195/200 in 1,920 s) |
 | Longest context | 262,144 tokens | 262,144 tokens (`agent_q8_256k`) |

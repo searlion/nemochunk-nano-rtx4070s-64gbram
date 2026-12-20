@@ -39,6 +39,7 @@ prompt chunks borrow that many slots). Same server tests:
 | Writing through the server, 600 tokens, with speculation | 63.2 / 66.9 tok/s |
 | 25,713-token log question | 15.0 s |
 | 251,486-token log question (the `FATAL` line 37 lines from the end) | 139.4 s, correct |
+| 251,456-token log, the `FATAL` line at 10% / at 50% of it | 139.3 s / 139.3 s, both correct |
 | Agent task | 19.1 / 19.0 s, correct |
 | VRAM in use, whole card | 11,694 MiB |
 
@@ -78,6 +79,7 @@ and client.
 | 25,713-token log question | 17.7 s | 15.0 s |
 | 100,071-token log question (`--ctx 131072` / `agent_q8_128k`) | 65.0 s (reading 62.0 s) | 50.0 s (reading 48.7 s in `kern-edge run`) |
 | 251,486-token log question (`--ctx 262144` / `agent_q8_256k`) | 184.1 s (reading 180.2 s) | 139.4 s |
+| 251,456-token log, answer at 10% / 50% | 227.0 s (first request) / 183.0 s, both correct | 139.3 s / 139.3 s, both correct |
 | Agent task | 25.1 s | 18.7-18.9 s |
 | GSM8K, first 200, zero-shot, 2,048-token cap | 195/200, 1,004 s, 64.3 tok/s | `agent_q8`: 193/200, 980 s, 68.3 tok/s (194/200 at `1bfd4c7`); `agent` (exact weights): 195/200, 1,920 s, 34.7 tok/s |
 | Longest context | 262,144 | 262,144 (`agent_q8_256k`) |

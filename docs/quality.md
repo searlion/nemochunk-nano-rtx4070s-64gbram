@@ -102,7 +102,7 @@ Results in [the measurements](../results/2026-12-21-speculation-and-tensor-cores
 | Does it still answer correctly? | GSM8K, first 200, `agent_q8` | 193 of 200 (194 on the build before the tensor cores; the two agree on 198 answers) |
 | | The same 200 on `agent` (exact weights) | 195 of 200 |
 | | The same 200 on nemochonk-engine | 195 of 200 |
-| | Log questions at 25,713, 100,071 and 251,486 tokens, agent task | all correct |
+| | Log questions at 25,713, 100,071 and 251,486 tokens (answer near the end), and at 251,456 tokens with the answer at 10% and at 50% | all correct |
 
 Decoding stays exact in the strong sense: GPU and CPU experts agree bit for
 bit, so the output does not depend on the expert cache, and speculation gives
@@ -131,8 +131,9 @@ repeats routing 20 times.
 - **Not compared against a running reference.** vLLM cannot run this model on
   this machine, so the oracle is a reimplementation from its source.
 - **Small samples.** 200 GSM8K questions, zero-shot, is a smoke test and not
-  the published benchmark protocol. Three long-context retrievals (all with the
-  answer near the end of the prompt), one agent task.
+  the published benchmark protocol. Five long-context retrievals (three with the
+  answer near the end of the prompt, two with it at 10% and 50%), one agent
+  task.
 - **Not run**: GPU memory-error tooling (`compute-sanitizer`).
 
 ## Running the checks
