@@ -16,6 +16,14 @@
 // 16 lanes as ((i) + (i + 8)) + ((i + 4) + (i + 12)), then (0 + 2) + (1 + 3).
 // Every product is exact in FP32, so only this order matters.
 //
+// With NEMO_FLAG_W2_COLS the records hold W2 by columns, and only the columns
+// that meet a nonzero input are read: about one in seven, because act() is zero
+// for every negative input. Order then (per output row): the columns are cut into
+// 4 segments; in a segment, the nonzero columns of each block of 32 are taken two
+// at a time, adding the second and then the first to the block's sum, which is
+// multiplied by the block scale and added to the segment's; the segments are
+// added as (0 + 1) + (2 + 3).
+//
 // Expert record layout in the checkpoint (per layer, contiguous, records in
 // lexicographic order of the expert number):
 //   [ w1.weight | w1.weight_scale | w2.weight | w2.weight_scale ]
@@ -23,6 +31,9 @@
 //   w1.weight_scale  [hidden, latent / 32]  E8M0, value 2^(code - 127)
 //   w2.weight        [latent, hidden / 2]
 //   w2.weight_scale  [latent, hidden / 32]
+// and with W2 by columns (written by scripts/quantise_dense.py), same sizes:
+//   w2 weights       [hidden, latent / 2]   low nibble: the even row
+//   w2 scales        [hidden / 32, latent]
 #include <immintrin.h>
 #include <kern_edge_cpu_abi.h>
 #include <stddef.h>
@@ -38,6 +49,9 @@
 #define NEMO_ROWS_A 256u // rows of W1 per task (multiple of 32)
 #define NEMO_ROWS_B 96u  // rows of W2 per task
 #define NEMO_FLAG_ACT_QUANT 1u
+#define NEMO_FLAG_W2_COLS 2u
+#define NEMO_SEGMENTS 4u   // column segments of W2, one task each
+#define NEMO_COL_ROWS 256u // rows of W2 accumulated in registers at a time
 
 typedef struct NemoMoeArgs {
     const uint8_t* layer_bufs[NEMO_MAX_LAYER_BUFS]; // record tables, one per buffer slot
@@ -49,8 +63,8 @@ typedef struct NemoMoeArgs {
     uint32_t hidden;
     uint32_t top_k;
     uint32_t num_experts;
-    uint32_t split_slot;    // MoE slot whose records span two buffers, or 0xFFFFFFFF
-    uint32_t split_records; // records held by the first of the two buffers
+    uint32_t split_slot[2];    // ascending: MoE slots whose records span two buffers, or 0xFFFFFFFF
+    uint32_t split_records[2]; // records held by the first of the two buffers
     uint32_t flags;
     uint32_t tokens;
 } NemoMoeArgs;
@@ -195,6 +209,11 @@ static inline __m512 nemo_act(__m512 v) {
 #define NEMO_PREFETCH_BYTES 1024
 #endif
 
+// Nonzero columns of W2 asked for ahead of their use.
+#ifndef NEMO_COLS_AHEAD
+#define NEMO_COLS_AHEAD 16u
+#endif
+
 // The four accumulator sets of one row, added in the order the file header gives.
 static inline float nemo_reduce_row(const __m512* acc) {
     const __m512 t = _mm512_add_ps(_mm512_add_ps(acc[0], acc[1]), _mm512_add_ps(acc[2], acc[3]));
@@ -250,7 +269,10 @@ static void nemo_split_half(const float* v, uint32_t n, float* even, float* odd)
 }
 #else
 // FP4 E2M1 code -> value as a BF16 word (bit 3 is the sign; both zeros map to +0).
+// The 16 weights twice: an index may carry a stray fifth bit.
 static const uint16_t k_fp4_bf16[32] = {0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0,
+                                        0x0000, 0xBF00, 0xBF80, 0xBFC0, 0xC000, 0xC040, 0xC080, 0xC0C0,
+                                        0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0,
                                         0x0000, 0xBF00, 0xBF80, 0xBFC0, 0xC000, 0xC040, 0xC080, 0xC0C0};
 
 // out[r] = sum_b scale[r][b] * sum_{i<32} W[r][32 b + i] * x[32 b + i] for rows
@@ -349,6 +371,134 @@ static void nemo_task_w2(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx)
 #endif
 }
 
+static _Alignas(64) float g_seg[NEMO_MAX_PAIRS][NEMO_SEGMENTS][NEMO_MAX_LATENT];
+
+// Scales 2^(code - 127) of 16 rows, clamped as elsewhere.
+static inline __m512 nemo_scales16(const uint8_t* s) {
+    __m512i e = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(const void*)s));
+    e = _mm512_min_epi32(_mm512_max_epi32(e, _mm512_set1_epi32(2)), _mm512_set1_epi32(252));
+    return _mm512_castsi512_ps(_mm512_slli_epi32(e, 23));
+}
+
+// Phase B with W2 by columns: one segment of the columns of one expert, all rows.
+static void nemo_task_w2_cols(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx) {
+    (void)worker_idx;
+    const NemoTaskCtx* t = (const NemoTaskCtx*)user_ctx;
+    const uint32_t slot = chunk_id / NEMO_SEGMENTS;
+    const uint32_t seg = chunk_id % NEMO_SEGMENTS;
+    const uint32_t latent = t->latent;
+    const uint32_t col_bytes = latent / 2u;
+    const uint32_t seg_cols = t->hidden / NEMO_SEGMENTS;
+    const size_t w1_bytes = (size_t)t->hidden * (latent / 2u) + (size_t)t->hidden * (latent / 32u);
+    const uint8_t* w2 = t->rec[slot] + w1_bytes + (size_t)seg * seg_cols * col_bytes;
+    const uint8_t* s2 =
+        t->rec[slot] + w1_bytes + (size_t)t->hidden * col_bytes + (size_t)(seg * seg_cols / 32u) * latent;
+    float* acc = g_seg[slot][seg];
+    for (uint32_t r = 0; r < latent; r += 16u) {
+        _mm512_store_ps(acc + r, _mm512_setzero_ps());
+    }
+
+    // The nonzero columns, in order; `first[g]` is where those of block g begin.
+    uint16_t cols[NEMO_MAX_HIDDEN / NEMO_SEGMENTS + 1u];
+    uint16_t first[NEMO_MAX_HIDDEN / NEMO_SEGMENTS / 32u + 1u];
+    const uint32_t blocks = seg_cols / 32u;
+    uint32_t n = 0;
+#if NEMO_BF16_DOT
+    const uint16_t* h = g_hb[slot] + (size_t)seg * seg_cols;
+#else
+    const float* he = g_he[slot] + (size_t)seg * seg_cols / 2u;
+    const float* ho = g_ho[slot] + (size_t)seg * seg_cols / 2u;
+#endif
+    for (uint32_t g = 0; g < blocks; ++g) {
+        first[g] = (uint16_t)n;
+        for (uint32_t i = 0; i < 32u; ++i) {
+            const uint32_t c = g * 32u + i;
+            cols[n] = (uint16_t)c;
+#if NEMO_BF16_DOT
+            n += (h[c] & 0x7FFFu) != 0u ? 1u : 0u;
+#else
+            n += ((i & 1u) != 0u ? ho[c / 2u] : he[c / 2u]) != 0.0f ? 1u : 0u;
+#endif
+        }
+    }
+    first[blocks] = (uint16_t)n;
+
+#if NEMO_BF16_DOT
+    const __m512i lut = _mm512_loadu_si512((const void*)k_fp4_bf16);
+#else
+    const __m128i lut = _mm_loadu_si128((const __m128i*)(const void*)k_fp4_x2);
+    const __m128i low_mask = _mm_set1_epi8(0x0F);
+#endif
+    for (uint32_t k = 0; k < n && k < NEMO_COLS_AHEAD; ++k) {
+        for (uint32_t b = 0; b < col_bytes; b += 64u) {
+            _mm_prefetch((const char*)(w2 + (size_t)cols[k] * col_bytes + b), _MM_HINT_T0);
+        }
+    }
+    for (uint32_t g = 0; g < blocks; ++g) {
+        const uint32_t lo = first[g];
+        const uint32_t hi = first[g + 1u];
+        if (lo == hi) {
+            continue;
+        }
+        for (uint32_t k = lo + NEMO_COLS_AHEAD; k < hi + NEMO_COLS_AHEAD && k < n; ++k) {
+            for (uint32_t b = 0; b < col_bytes; b += 64u) {
+                _mm_prefetch((const char*)(w2 + (size_t)cols[k] * col_bytes + b), _MM_HINT_T0);
+            }
+        }
+        for (uint32_t row0 = 0; row0 < latent; row0 += NEMO_COL_ROWS) {
+            const uint32_t vecs = (latent - row0 < NEMO_COL_ROWS ? latent - row0 : NEMO_COL_ROWS) / 16u;
+            __m512 part[NEMO_COL_ROWS / 16u];
+            for (uint32_t i = 0; i < vecs; ++i) {
+                part[i] = _mm512_setzero_ps();
+            }
+            for (uint32_t k = lo; k < hi; k += 2u) {
+                const uint32_t ca = cols[k];
+                const int two = k + 1u < hi;
+                const uint32_t cb = two ? cols[k + 1u] : ca;
+                const uint8_t* pa = w2 + (size_t)ca * col_bytes + row0 / 2u;
+                const uint8_t* pb = w2 + (size_t)cb * col_bytes + row0 / 2u;
+#if NEMO_BF16_DOT
+                // Per 16 rows: word 2r = row r of column a, word 2r + 1 = row r of column b. The
+                // lookup reads 5 bits of a word; the table repeats, so the fifth does not matter.
+                const __m512i xv = _mm512_set1_epi32((int32_t)(h[ca] | (two ? (uint32_t)h[cb] << 16u : 0u)));
+                for (uint32_t i = 0; i < vecs; ++i) {
+                    const __m512i a =
+                        _mm512_cvtepu8_epi64(_mm_loadl_epi64((const __m128i*)(const void*)(pa + (size_t)i * 8u)));
+                    const __m512i b =
+                        _mm512_cvtepu8_epi64(_mm_loadl_epi64((const __m128i*)(const void*)(pb + (size_t)i * 8u)));
+                    const __m512i ab = _mm512_or_si512(a, _mm512_slli_epi64(b, 16));
+                    const __m512i q = _mm512_or_si512(ab, _mm512_slli_epi64(ab, 28));
+                    part[i] = _mm512_dpbf16_ps(part[i], (__m512bh)_mm512_permutexvar_epi16(q, lut), (__m512bh)xv);
+                }
+#else
+                // Inputs and weights carry the factors 0.5 and 2 of the row kernel above.
+                const __m512 xa = _mm512_set1_ps((ca & 1u) != 0u ? ho[ca / 2u] : he[ca / 2u]);
+                const __m512 xb = _mm512_set1_ps((cb & 1u) != 0u ? ho[cb / 2u] : he[cb / 2u]);
+                for (uint32_t i = 0; i < vecs; ++i) {
+                    const __m128i a = _mm_loadl_epi64((const __m128i*)(const void*)(pa + (size_t)i * 8u));
+                    const __m128i b = _mm_loadl_epi64((const __m128i*)(const void*)(pb + (size_t)i * 8u));
+                    const __m128i na =
+                        _mm_unpacklo_epi8(_mm_and_si128(a, low_mask), _mm_and_si128(_mm_srli_epi16(a, 4), low_mask));
+                    const __m128i nb =
+                        _mm_unpacklo_epi8(_mm_and_si128(b, low_mask), _mm_and_si128(_mm_srli_epi16(b, 4), low_mask));
+                    if (two) {
+                        part[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, nb))),
+                                                  xb, part[i]);
+                    }
+                    part[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, na))), xa,
+                                              part[i]);
+                }
+#endif
+            }
+            const uint8_t* sr = s2 + (size_t)g * latent + row0;
+            for (uint32_t i = 0; i < vecs; ++i) {
+                float* at = acc + row0 + (size_t)i * 16u;
+                _mm512_store_ps(at, _mm512_fmadd_ps(part[i], nemo_scales16(sr + (size_t)i * 16u), _mm512_load_ps(at)));
+            }
+        }
+    }
+}
+
 // Rank of `e` among the decimal strings "0" .. "n-1" in lexicographic order.
 static uint32_t nemo_lex_rank(uint32_t e, uint32_t n) {
     char se[12];
@@ -441,15 +591,15 @@ int32_t nemo_moe_routed(const uint8_t* args_pack, uint32_t args_size, const Kern
                 return -7;
             }
             uint32_t rank = nemo_lex_rank((uint32_t)id, a->num_experts);
-            // Buffer slots: MoE slot s lives in buffer s, except that the split
+            // Buffer slots: MoE slot s lives in buffer s, except that a split
             // slot takes two buffers and shifts every later slot by one.
             uint32_t buf = moe_slot;
-            if (a->split_slot != 0xFFFFFFFFu) {
-                if (moe_slot > a->split_slot) {
-                    buf = moe_slot + 1u;
-                } else if (moe_slot == a->split_slot && rank >= a->split_records) {
-                    buf = moe_slot + 1u;
-                    rank -= a->split_records;
+            for (uint32_t s = 0; s < 2u; ++s) {
+                if (moe_slot > a->split_slot[s]) {
+                    ++buf;
+                } else if (moe_slot == a->split_slot[s] && rank >= a->split_records[s]) {
+                    ++buf;
+                    rank -= a->split_records[s];
                 }
             }
             if (buf >= NEMO_MAX_LAYER_BUFS || a->layer_bufs[buf] == NULL) {
@@ -483,6 +633,17 @@ int32_t nemo_moe_routed(const uint8_t* args_pack, uint32_t args_size, const Kern
         return 0;
     }
     ctx->parallel_steal(ctx->pool_handle, t.pairs * (a->hidden / NEMO_ROWS_A), nemo_task_w1, &t);
-    ctx->parallel_steal(ctx->pool_handle, t.pairs * (a->latent / NEMO_ROWS_B), nemo_task_w2, &t);
+    if ((a->flags & NEMO_FLAG_W2_COLS) == 0u) {
+        ctx->parallel_steal(ctx->pool_handle, t.pairs * (a->latent / NEMO_ROWS_B), nemo_task_w2, &t);
+        return 0;
+    }
+    ctx->parallel_steal(ctx->pool_handle, t.pairs * NEMO_SEGMENTS, nemo_task_w2_cols, &t);
+    for (uint32_t p = 0; p < t.pairs; ++p) {
+        for (uint32_t r = 0; r < a->latent; r += 16u) {
+            const __m512 lo = _mm512_add_ps(_mm512_load_ps(g_seg[p][0] + r), _mm512_load_ps(g_seg[p][1] + r));
+            const __m512 hi = _mm512_add_ps(_mm512_load_ps(g_seg[p][2] + r), _mm512_load_ps(g_seg[p][3] + r));
+            _mm512_storeu_ps(t.y[p] + r, _mm512_add_ps(lo, hi));
+        }
+    }
     return 0;
 }

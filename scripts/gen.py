@@ -1484,6 +1484,8 @@ def main(argv: list[str] | None = None) -> None:
             cache_slots=int(profile_cfg.get("expert_cache_slots", 0)),
             dense_q8=dense_q8,
             fetch_ahead=bool(profile_cfg.get("fetch_ahead", False)),
+            spec_tokens=int(profile_cfg.get("spec_tokens", 0)),
+            expert_cols=bool(profile_cfg.get("expert_cols", False)),
         )
     else:
         manifest = generate_starter_manifest(

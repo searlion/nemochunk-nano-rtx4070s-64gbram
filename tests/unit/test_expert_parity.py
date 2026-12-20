@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT / "tests" / "ref"))
 from harness import CpuAbiRunner, CudaDriver  # noqa: E402
 from refmodel import Checkpoint, act_quant, r16  # noqa: E402
 from test_nemo_core import Dev, u32  # noqa: E402
-from test_nemo_moe_cpu import call_kernel, layer_runs, lex_order  # noqa: E402
+from test_nemo_moe_cpu import by_columns, call_kernel, layer_runs, lex_order  # noqa: E402
 
 BF16 = ml_dtypes.bfloat16
 F32 = np.float32
@@ -39,7 +39,7 @@ STRIDE = 16
 MAX_TOKENS = 8  # tokens one CPU call takes
 
 
-def gpu_pairs(d: Dev, records: np.ndarray, x: np.ndarray, slots: np.ndarray, latent: int, hidden: int, quant: bool, base: int) -> np.ndarray:
+def gpu_pairs(d: Dev, records: np.ndarray, x: np.ndarray, slots: np.ndarray, latent: int, hidden: int, quant: bool, base: int, cols: bool) -> np.ndarray:
     """Outputs [tokens, top_k, latent] of the pairs, from the pool `records` with its slots from `base` on in a second buffer."""
     tokens, top_k = slots.shape
     rec = records.shape[1]
@@ -51,7 +51,8 @@ def gpu_pairs(d: Dev, records: np.ndarray, x: np.ndarray, slots: np.ndarray, lat
     phid, pyp = d.zeros(tokens * top_k * hidden * 2), d.zeros(tokens * top_k * latent * 4)
     tail = [u32(rec), u32(STRIDE), u32(base)]
     d.drv.launch(MOD, "nemo_exp_w1_one", (hidden // 32, tokens * top_k, 1), (512, 1, 1), [*pool, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(top_k), u32(2 if quant else 0), *tail])
-    d.drv.launch(MOD, "nemo_exp_w2_one", (latent // 32, tokens * top_k, 1), (512, 1, 1), [*pool, phid, pyp, u32(latent), u32(hidden), u32(top_k), *tail])
+    entry, grid, block = ("nemo_exp_w2_cols_one", 1, latent // 2) if cols else ("nemo_exp_w2_one", latent // 32, 512)
+    d.drv.launch(MOD, entry, (grid, tokens * top_k, 1), (block, 1, 1), [*pool, phid, pyp, u32(latent), u32(hidden), u32(top_k), *tail])
     out = d.get(pyp, tokens * top_k * latent, F32).reshape(tokens, top_k, latent)
     d.release(6)
     return out
@@ -62,15 +63,30 @@ def compare(name: str, d: Dev, runner: CpuAbiRunner, bufs: list[int], split: tup
     tokens, top_k = ids.shape
     uniq = np.unique(ids)
     slots = np.searchsorted(uniq, ids).astype(np.int32)
-    for quant in (True, False):
-        cpu = np.concatenate([call_kernel(runner, bufs, 0, x[t : t + MAX_TOKENS], ids[t : t + MAX_TOKENS], latent, hidden, n_exp, split[0], split[1], quant) for t in range(0, tokens, MAX_TOKENS)])
+    flipped = by_columns(records, latent, hidden)
+    # The CPU kernel looks records up by rank in a whole table: for the column form, one with the used ones only.
+    order = lex_order(n_exp)
+    whole = np.zeros((n_exp, records.shape[1]), np.uint8)
+    for e, r in zip(uniq, flipped):
+        whole[order.index(int(e))] = r
+    rows_out = None
+    for quant, cols in ((True, False), (False, False), (True, True), (False, True)):
+        tables, cut = ([whole.ctypes.data], (0xFFFFFFFF, 0)) if cols else (bufs, split)
+        cpu = np.concatenate([call_kernel(runner, tables, 0, x[t : t + MAX_TOKENS], ids[t : t + MAX_TOKENS], latent, hidden, n_exp, cut[0], cut[1], quant, cols) for t in range(0, tokens, MAX_TOKENS)])
+        if not quant and not cols:
+            rows_out = cpu
+        elif not quant:
+            scale = np.abs(rows_out).max(axis=2, keepdims=True)
+            worst = float((np.abs(cpu.astype(np.float64) - rows_out) / scale).max())
+            print(f"  {name}: W2 by columns against by rows, largest difference {worst:.2g} of a pair's largest output {'PASS' if worst < 1e-5 else 'FAIL'}")
+            assert worst < 1e-5, name
         for base in (len(records), len(records) // 2):
-            gpu = gpu_pairs(d, records, x, slots, latent, hidden, quant, base)
+            gpu = gpu_pairs(d, flipped if cols else records, x, slots, latent, hidden, quant, base, cols)
             same = gpu.view(np.uint32) == cpu.view(np.uint32)
             worst = float(np.abs(gpu.astype(np.float64) - cpu).max())
             ok = bool(same.all())
             kind = "one pool buffer" if base == len(records) else "two pool buffers"
-            print(f"  {name}, quant={quant}, GPU {kind}: {int(same.sum())}/{same.size} values bit-identical (largest difference {worst:.3g}) {'PASS' if ok else 'FAIL'}")
+            print(f"  {name}, quant={quant}, W2 by {"columns" if cols else "rows"}, GPU {kind}: {int(same.sum())}/{same.size} values bit-identical (largest difference {worst:.3g}) {'PASS' if ok else 'FAIL'}")
             assert ok, name
 
 

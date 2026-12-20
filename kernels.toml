@@ -75,7 +75,7 @@ sha256 = { avx512_bf16 = "9e83898a0aa1202a6c844ac7a3bb6c238f044dc77740a5e53efe5f
 source = "kernels/cpu/nemo_moe_cpu.c"
 entries = ["nemo_moe_routed"]
 abi = "cpu_cabi"
-sha256 = { avx512_bf16 = "fbbfe6b3b7f42c2ef04fbe6ce5fc7ca1ac71500633eeef8451bb201a5b4b3707" }
+sha256 = { avx512_bf16 = "b3c5bbffd92f6b34d81828d96bd262ee340c082dc7050ececabc71184c52786d" }
 
 [cuda_kernels.nemo_core]
 source = "kernels/cuda/nemo_core.cu"
@@ -115,10 +115,23 @@ entries = [
     "nemo_exp_group",
     "nemo_exp_w1",
     "nemo_exp_w2",
+    "nemo_exp_w2_cols",
     "nemo_exp_w1_one",
     "nemo_exp_w2_one",
+    "nemo_exp_w2_cols_one",
     "nemo_exp_sum",
-    "nemo_exp_sum_mix", "nemo_q8_gemv", "nemo_q8_unpack",
+    "nemo_exp_sum_mix",
+    "nemo_q8_gemm",
+    "nemo_q8_unpack",
     "nemo_gather_last",
+    "nemo_gdp_conv_keep",
+    "nemo_gdp_recur_keep",
+    "nemo_spec_begin",
+    "nemo_mtp_input",
+    "nemo_add_norm",
+    "nemo_spec_guess",
+    "nemo_spec_argmax",
+    "nemo_spec_accept",
+    "nemo_spec_rollback",
 ]
-sha256 = { sm_89 = "61ae42ab040727f5d5a35313104300de1bda384e6a95e59932595a99e8977caa" }
+sha256 = { sm_89 = "c1355d2dc8eaeba51e5b576837641c5157fd3b9356e1904a0a4da56ac25b0161" }

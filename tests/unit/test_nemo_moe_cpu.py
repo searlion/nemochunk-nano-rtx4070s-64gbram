@@ -21,13 +21,26 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "unit"))
 sys.path.insert(0, str(ROOT / "tests" / "ref"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from harness import CpuAbiRunner  # noqa: E402
+from quantise_dense import flip_nibbles  # noqa: E402
 from refmodel import Checkpoint, act_quant, nibble_lut, r16  # noqa: E402
 
 F32 = np.float32
 MAX_BUFS = 32
 LUT = nibble_lut(True)
+
+
+def by_columns(records: np.ndarray, latent: int, hidden: int) -> np.ndarray:
+    """Expert records [n, bytes] with their second matrix stored by columns."""
+    out = np.array(records)
+    first = hidden * latent // 2 + hidden * latent // 32
+    size = latent * hidden // 2
+    for src, dst in zip(records, out):
+        dst[first : first + size] = flip_nibbles(src[first : first + size].reshape(latent, hidden // 2)).reshape(-1)
+        dst[first + size :] = src[first + size :].reshape(latent, hidden // 32).T.reshape(-1)
+    return out
 
 
 def lex_order(n: int) -> list[int]:
@@ -76,6 +89,7 @@ def call_kernel(
     split_slot: int,
     split_records: int,
     quant: bool,
+    cols: bool = False,
 ) -> np.ndarray:
     """Outputs [tokens, top_k, latent] for `x` [tokens, latent] and `ids` [tokens, top_k] (-1: skip the pair).
 
@@ -90,7 +104,7 @@ def call_kernel(
     watch = (moe_slot + 1) << 48
     padded = bufs + [0] * (MAX_BUFS - len(bufs))
     pack = struct.pack(
-        f"<{MAX_BUFS}QQQQQIIIIIIII",
+        f"<{MAX_BUFS}QQQQQIIIIIIIIII",
         *padded,
         x.ctypes.data,
         table.ctypes.data,
@@ -101,8 +115,10 @@ def call_kernel(
         top_k,
         num_experts,
         split_slot,
+        0xFFFFFFFF,
         split_records,
-        1 if quant else 0,
+        0,
+        (1 if quant else 0) | (2 if cols else 0),
         tokens,
     )
     assert runner.get_op_abi_args_size("nemo_moe_routed") == len(pack), "args struct size mismatch"
@@ -145,6 +161,10 @@ def test_synthetic(runner: CpuAbiRunner) -> None:
     for quant in (False, True):
         got = call_kernel(runner, [table.ctypes.data], 0, x, ids, latent, hidden, n_exp, 0xFFFFFFFF, 0, quant)
         check(f"synthetic quant={quant}", got[ids >= 0], want_for(quant)[ids >= 0], 2e-5)
+        assert (got[1, [1, 3]] == UNTOUCHED).all(), "a skipped pair was written"
+        flipped = by_columns(table, latent, hidden)
+        got = call_kernel(runner, [flipped.ctypes.data], 0, x, ids, latent, hidden, n_exp, 0xFFFFFFFF, 0, quant, cols=True)
+        check(f"synthetic quant={quant}, W2 by columns", got[ids >= 0], want_for(quant)[ids >= 0], 2e-5)
         assert (got[1, [1, 3]] == UNTOUCHED).all(), "a skipped pair was written"
     print("  synthetic skipped pairs left alone: PASS")
     # Split table: first 5 records in one buffer, the rest in another, as MoE slot 1.

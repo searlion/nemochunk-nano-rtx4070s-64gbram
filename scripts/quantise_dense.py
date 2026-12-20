@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the one-byte form of the dense weights a manifest asks for.
+"""Write the weights a manifest wants in another form than the checkpoint's.
 
 A profile with `dense_q8` stores the weights of its matrix products as one byte
 a value plus one exponent byte per row per 32 inputs:
@@ -14,10 +14,18 @@ a value plus one exponent byte per row per 32 inputs:
   fits the block's largest magnitude. Used for the layers the reference keeps
   in BF16; this one rounds, and the script reports by how much.
 
+A profile with `expert_cols` stores the second matrix of every routed expert by
+columns, so that a product can skip the columns whose input is zero: the same
+4-bit codes and scales in another order, exactly.
+
+    weights [hidden, latent / 2]   low nibble: the even row
+    scales  [hidden / 32, latent]
+
 The manifest names what it needs in its buffers' `bind` entries,
-`q8:<kind>:<stem>|<stem>...:codes` and `...:exps`. The output directory holds
-links to the checkpoint's own files plus `nemo-q8.safetensors`, and is used
-in place of the checkpoint directory from then on:
+`q8:<kind>:<stem>|<stem>...:codes` and `...:exps`, and `cols:<stem>`. The output
+directory holds links to the checkpoint's own files plus `nemo-q8.safetensors`
+and `nemo-cols.safetensors`, and is used in place of the checkpoint directory
+from then on (the two files are only read by `kern-edge pack`):
 
     python scripts/gen.py --profile agent_q8 --checkpoint "$NEMO_CKPT" --no-verify
     python scripts/quantise_dense.py --manifest artifacts/manifests/*/agent_q8.json \\
@@ -31,11 +39,13 @@ import json
 import os
 import struct
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
 OUT_NAME = "nemo-q8.safetensors"
+COLS_NAME = "nemo-cols.safetensors"
 ROWS_AT_A_TIME = 8192
 
 
@@ -113,7 +123,7 @@ class Shards:
     def __init__(self, directory: Path) -> None:
         self.tensors: dict[str, tuple[Path, str, list[int], int]] = {}
         for path in sorted(directory.glob("*.safetensors")):
-            if path.name == OUT_NAME:
+            if path.name in (OUT_NAME, COLS_NAME):
                 continue
             with path.open("rb") as f:
                 (n,) = struct.unpack("<Q", f.read(8))
@@ -131,6 +141,48 @@ class Shards:
         raw = raw.reshape(count, shape[1])
         return (raw.astype(np.uint32) << 16).view(np.float32) if dtype == "BF16" else raw
 
+    def packed(self, name: str) -> np.ndarray:
+        path, have, shape, offset = self.tensors[name]
+        if have != "U8" or len(shape) != 2:
+            raise SystemExit(f"`{name}` is {have} {shape}, expected a packed U8 matrix")
+        return np.fromfile(path, dtype=np.uint8, count=shape[0] * shape[1], offset=offset).reshape(shape)
+
+
+def flip_nibbles(w: np.ndarray) -> np.ndarray:
+    """A matrix of two 4-bit values a byte, low nibble first, transposed: its own inverse."""
+    values = np.empty((w.shape[0], 2 * w.shape[1]), np.uint8)
+    values[:, 0::2] = w & 15
+    values[:, 1::2] = w >> 4
+    t = np.ascontiguousarray(values.T)
+    return t[:, 0::2] | (t[:, 1::2] << 4)
+
+
+def write_columns(shards: Shards, stems: list[str], path: Path) -> int:
+    """`cols:<stem>` = [weights by columns | scales by columns] of each stem, checked against the original."""
+
+    def record(stem: str) -> np.ndarray:
+        w, s = shards.packed(f"{stem}.weight"), shards.packed(f"{stem}.weight_scale")
+        t = flip_nibbles(w)
+        if not np.array_equal(flip_nibbles(t), w):
+            raise SystemExit(f"`{stem}`: the column form does not give the matrix back")
+        return np.concatenate([t.reshape(-1), np.ascontiguousarray(s.T).reshape(-1)])
+
+    size = record(stems[0]).size
+    header = {f"cols:{stem}": {"dtype": "U8", "shape": [size], "data_offsets": [i * size, (i + 1) * size]} for i, stem in enumerate(stems)}
+    blob = json.dumps(header, separators=(",", ":")).encode()
+    blob += b" " * (-(8 + len(blob)) % 4096)
+    tmp = path.with_name(path.name + ".part")
+    with tmp.open("wb") as f, ThreadPoolExecutor() as pool:
+        f.write(struct.pack("<Q", len(blob)) + blob)
+        for first in range(0, len(stems), 64):
+            for r in pool.map(record, stems[first : first + 64]):
+                if r.size != size:
+                    raise SystemExit("the experts differ in size")
+                f.write(r.tobytes())
+            print(f"  columns: {min(first + 64, len(stems))} of {len(stems)} experts", file=sys.stderr, flush=True)
+    os.replace(tmp, path)
+    return size * len(stems)
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -141,8 +193,10 @@ def main() -> int:
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     wanted: dict[str, tuple[str, list[str], list[int]]] = {}
+    columns: list[str] = []
     for name, b in sorted(manifest["buffers"].items()):
         bind = b.get("bind") or []
+        columns += [x.removeprefix("cols:") for x in bind if x.startswith("cols:")]
         if len(bind) == 1 and bind[0].startswith("q8:") and bind[0].endswith(":codes"):
             _, kind, stems, _ = bind[0].split(":")
             wanted[bind[0][: -len(":codes")]] = (kind, stems.split("|"), b["shape"])
@@ -163,7 +217,7 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     for src in sorted(args.checkpoint.iterdir()):
         dst = args.out / src.name
-        if src.name != OUT_NAME and not dst.exists():
+        if src.name not in (OUT_NAME, COLS_NAME) and not dst.exists():
             os.symlink(src.resolve(), dst)
     tmp = args.out / (OUT_NAME + ".part")
     stats = {"e4m3": [0, 0], "int8": [0, 0]}
@@ -207,6 +261,7 @@ def main() -> int:
         "exact_fp8": {"matrices": stats["e4m3"][0], "values": stats["e4m3"][1], "differences": 0},
         "int8": {"matrices": stats["int8"][0], "values": stats["int8"][1], "relative_rms_error": (err2 / ref2) ** 0.5 if ref2 else 0.0},
         "bytes": offset,
+        "experts_by_columns": {"matrices": len(columns), "bytes": write_columns(shards, columns, args.out / COLS_NAME) if columns else 0},
     }
     print(json.dumps(report))
     return 0

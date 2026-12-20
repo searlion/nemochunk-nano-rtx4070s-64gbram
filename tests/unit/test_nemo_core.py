@@ -541,22 +541,23 @@ def test_cache(d: Dev, rng: np.random.Generator) -> None:
         print(f"  cache_refill of {label} tail ({len(best)} of {room} slots): {'PASS' if ok else 'FAIL'}")
         assert ok
 
-    # The copy behind it: three layers, the second split over two host buffers.
-    host = [rng.integers(0, 256, size=(n, rec), dtype=np.uint8) for n in (9, 4, 5, 9)]
+    # The copy behind it: four layers, the second and the last split over two host buffers.
+    host = [rng.integers(0, 256, size=(n, rec), dtype=np.uint8) for n in (9, 4, 5, 9, 2, 7)]
     phost = [d.put(h, np.uint8).value for h in host]
     parts = [d.put(np.full((6, rec), 0xAA, np.uint8), np.uint8) for _ in range(3)]
-    req = np.array([[0, 8, 1, 0], [1, 3, 6, 0], [1, 4, 7, 0], [-1, 0, 2, 0], [2, 0, 6 + 512, 0]], np.int32)
+    req = np.array([[0, 8, 1, 0], [1, 3, 6, 0], [1, 4, 7, 0], [-1, 0, 2, 0], [2, 0, 6 + 512, 0], [3, 1, 3, 0], [3, 2, 4, 0]], np.int32)
 
     class HostRecords(ctypes.Structure):
-        _fields_ = [("bufs", ctypes.c_uint64 * 32), ("parts", ctypes.c_uint64 * 3), ("req", ctypes.c_uint64), ("nums", ctypes.c_uint32 * 4)]
+        _fields_ = [("bufs", ctypes.c_uint64 * 32), ("parts", ctypes.c_uint64 * 3), ("req", ctypes.c_uint64), ("nums", ctypes.c_uint32 * 6)]
 
-    arg = HostRecords((ctypes.c_uint64 * 32)(*phost), (ctypes.c_uint64 * 3)(*(p.value for p in parts)), d.put(req, np.int32).value, (ctypes.c_uint32 * 4)(1, 4, rec, 6))
-    d.drv.launch(MOD, "nemo_cache_fill", (-(-rec // (16 * 256)), 5, 1), (256, 1, 1), [arg])
+    arg = HostRecords((ctypes.c_uint64 * 32)(*phost), (ctypes.c_uint64 * 3)(*(p.value for p in parts)), d.put(req, np.int32).value, (ctypes.c_uint32 * 6)(1, 3, 4, 2, rec, 6))
+    d.drv.launch(MOD, "nemo_cache_fill", (-(-rec // (16 * 256)), len(req), 1), (256, 1, 1), [arg])
     pool = np.stack([d.get(p, 6 * rec, np.uint8).reshape(6, rec) for p in parts])
     want = np.full((3, 6, rec), 0xAA, np.uint8)
     want[0, 1], want[1, 0], want[1, 1], want[2, 0] = host[0][8], host[1][3], host[2][0], host[3][0]
+    want[0, 3], want[0, 4] = host[4][1], host[5][0]
     ok = (pool == want).all()
-    print(f"  cache_fill (layers, split layer, pool parts): {'PASS' if ok else 'FAIL'}")
+    print(f"  cache_fill (layers, two split layers, pool parts): {'PASS' if ok else 'FAIL'}")
     assert ok
 
 
@@ -567,7 +568,7 @@ def test_q8(d: Dev, rng: np.random.Generator) -> None:
 
     for kind in ("e4m3", "int8"):
         flag = 1 if kind == "int8" else 0
-        for n, k in ((37, 768), (16, 3072), (9, 4096), (8, 96), (11, 8192)):
+        for n, k in ((37, 768), (16, 3072), (9, 4096), (8, 96), (11, 8192), (9, 6144), (10, 12288)):
             codes = rng.integers(0, 256, size=(n, k), dtype=np.uint8)
             if kind == "e4m3":
                 codes[(codes & 0x7F) == 0x7F] = 0  # NaN codes do not occur
@@ -578,10 +579,23 @@ def test_q8(d: Dev, rng: np.random.Generator) -> None:
             want = w @ x.astype(np.float64)
             pc, pe, px = d.put(codes, np.uint8), d.put(exps, np.uint8), d.put(x, BF16)
             py = d.zeros(n * 4)
-            d.run("nemo_q8_gemv", -(-n // 8), 256, [pc, pe, px, py, u32(n), u32(k), u32(flag | 2)])
-            close_f32(f"q8_gemv {kind} [{n}, {k}] f32", d.get(py, n, F32), want, tol=2e-5)
-            d.run("nemo_q8_gemv", -(-n // 8), 256, [pc, pe, px, py, u32(n), u32(k), u32(flag)])
-            close_bf16(f"q8_gemv {kind} [{n}, {k}] bf16", d.get(py, n, BF16), r16(want.astype(F32)))
+            one = cu(d, 1)
+            d.run("nemo_q8_gemm", -(-n // 8), 256, [pc, pe, px, py, u32(n), u32(k), u32(flag | 2), one, u32(1)])
+            single = d.get(py, n, F32)
+            close_f32(f"q8_gemm {kind} [{n}, {k}] f32", single, want, tol=2e-5)
+            d.run("nemo_q8_gemm", -(-n // 8), 256, [pc, pe, px, py, u32(n), u32(k), u32(flag), one, u32(1)])
+            close_bf16(f"q8_gemm {kind} [{n}, {k}] bf16", d.get(py, n, BF16), r16(want.astype(F32)))
+            # A row's bits must not depend on how many rows go with it: a speculative step
+            # has to choose the tokens that single steps would.
+            for rows in (2, 3, 4):
+                xs = np.stack([bf(rng, k) for _ in range(rows - 1)] + [x])
+                pys = d.put(np.full((4, n), 7.0, F32), F32)
+                d.run("nemo_q8_gemm", -(-n // 8), 256, [pc, pe, d.put(xs, BF16), pys, u32(n), u32(k), u32(flag | 2), cu(d, rows), u32(4)])
+                ys = d.get(pys, 4 * n, F32).reshape(4, n)
+                assert ys[rows - 1].tobytes() == single.tobytes(), f"{kind} [{n}, {k}]: a row of {rows} differs from the row alone"
+                assert (ys[rows:] == 7.0).all(), "wrote behind the last row"
+                d.release(3)
+            print(f"  q8_gemm {kind} [{n}, {k}]: 2, 3 and 4 rows give the bits of one: PASS")
             pout = d.zeros(n * k * 2)
             words = n * k // 8
             d.run("nemo_q8_unpack", -(-words // 256), 256, [pc, pe, pout, u32(words), u32(flag)])
@@ -589,7 +603,119 @@ def test_q8(d: Dev, rng: np.random.Generator) -> None:
             ok = np.array_equal(got, w)
             print(f"  q8_unpack {kind} [{n}, {k}] is the exact BF16 form: {'PASS' if ok else 'FAIL'}")
             assert ok
-            d.release(5)
+            d.release(6)
+
+
+def test_keep_rollback(d: Dev, rng: np.random.Generator) -> None:
+    """A step of 4 tokens with some taken back leaves the bits of the tokens kept, fed one at a time."""
+    heads, kd, vd, nh, eps, rows = 24, 128, 64, 3, 1e-5, 4
+    gate_dim, cdim = heads * vd, heads * kd + heads * nh * (kd + vd)
+    stride, hsize = cdim + gate_dim, heads * vd * kd
+    mixed, db = bf(rng, rows, stride), bf(rng, rows, heads * (1 + nh))
+    weights = [d.put(bf(rng, cdim, 4, scale=0.5), BF16), d.put(bf(rng, heads, scale=0.5), BF16), d.put(bf(rng, heads), BF16), d.put(bf(rng, gate_dim), BF16)]
+    pw, palog, pbias, ponorm = weights
+    state0, h0 = bf(rng, 3, cdim), rng.standard_normal(hsize).astype(F32)
+    tail = [u32(heads), u32(kd), u32(vd), u32(nh), f32(eps), u32(stride)]
+
+    def step(pstate: ctypes.c_void_p, ph: ctypes.c_void_p, at: int, n: int, keep: tuple | None) -> np.ndarray:
+        pm, pdb, pc, pout, pcu = d.put(mixed[at : at + n], BF16), d.put(db[at : at + n], BF16), d.zeros(n * cdim * 2), d.zeros(n * gate_dim * 2), cu(d, n)
+        pgate, sfx = ctypes.c_void_p(pm.value + cdim * 2), "_keep" if keep else ""
+        d.drv.launch(MOD, "nemo_gdp_conv" + sfx, (-(-cdim // 256), 1, 1), (256, 1, 1), [pm, pstate, pw, pc, *([keep[0]] if keep else []), u32(cdim), u32(stride), pcu])
+        d.run("nemo_gdp_recur" + sfx, heads, vd * 8, [pc, pdb, palog, pbias, ph, *([keep[1]] if keep else []), pgate, ponorm, pout, *tail, pcu])
+        out = d.get(pout, n * gate_dim, BF16)
+        d.release(5)
+        return out
+
+    ps, ph = d.put(state0, BF16), d.put(h0, F32)
+    alone = [(state0.tobytes(), h0.tobytes())]
+    outs = []
+    for t in range(rows):
+        outs.append(step(ps, ph, t, 1, None))
+        alone.append((d.get(ps, 3 * cdim, BF16).tobytes(), d.get(ph, hsize, F32).tobytes()))
+    for n in range(1, rows + 1):
+        for taken in range(1, n + 1):
+            ps, ph = d.put(state0, BF16), d.put(h0, F32)
+            kc, kh = d.zeros((rows + 2) * cdim * 2), d.zeros(rows * hsize * 4)
+            out = step(ps, ph, 0, n, (kc, kh))
+            real, acc = cu(d, n), cu(d, taken)
+            words = cdim * 2 // 16
+            d.run("nemo_spec_rollback", -(-3 * words // 256), 256, [ps, kc, u32(1), u32(3), u32(words), u32(rows + 2), ctypes.c_int32(0), real, acc])
+            hwords = hsize * 4 // 16
+            d.run("nemo_spec_rollback", -(-hwords // 256), 256, [ph, kh, u32(1), u32(1), u32(hwords), u32(rows - 1), ctypes.c_int32(-1), real, acc])
+            got = (d.get(ps, 3 * cdim, BF16).tobytes(), d.get(ph, hsize, F32).tobytes())
+            assert out.tobytes() == np.concatenate(outs[:n]).tobytes(), f"{n} tokens: outputs"
+            assert got[0] == alone[taken][0], f"{taken} of {n} tokens kept: conv state"
+            assert got[1] == alone[taken][1], f"{taken} of {n} tokens kept: recurrent state"
+            d.release(6)
+    print("  gdp_*_keep, spec_rollback: every (tokens, kept) pair up to 4 gives the bits of single steps: PASS")
+
+
+def test_spec(d: Dev, rng: np.random.Generator) -> None:
+    """Guessing, checking and the MTP layer's input."""
+    # Start of a step.
+    pids, preal, pdraft = d.put(np.full(4, 9, np.int64), np.int64), d.zeros(8), d.zeros(8)
+    d.run("nemo_spec_begin", 1, 32, [d.put(np.array([77, 5, 5, 5], np.int64), np.int64), pids, preal, pdraft, u32(4)])
+    assert d.get(pids, 4, np.int64).tolist() == [77, 0, 0, 0]
+    assert d.get(preal, 2, np.int32).tolist() == [0, 1] and d.get(pdraft, 2, np.int32).tolist() == [0, 1]
+
+    # Guesses: joined probability against the two bounds; a stopped chain stays stopped.
+    n, pprob = 5000, d.zeros(4)
+    logits = rng.standard_normal(n).astype(F32)
+    logits[[4321, 1234]] = 9.0  # a tie: the lowest id
+    p = np.exp(logits.astype(np.float64) - 9.0)
+    p = 1.0 / p.sum()
+    pl = d.put(logits, F32)
+    for join, nxt, want in ((p * 0.99, p * 0.99, (1234, 2, 1)), (p * 0.99, p * 1.01, (1234, 2, 0)), (p * 1.01, p * 1.01, (0, 1, 0))):
+        d.run("nemo_spec_begin", 1, 32, [d.put(np.array([77], np.int64), np.int64), pids, preal, pdraft, u32(4)])
+        d.run("nemo_spec_guess", 1, 1024, [pl, u32(n), u32(1), pids, preal, pdraft, pprob, f32(join), f32(nxt)])
+        got = (int(d.get(pids, 4, np.int64)[1]), int(d.get(preal, 2, np.int32)[1]), int(d.get(pdraft, 2, np.int32)[1]))
+        assert got == want, (got, want)
+        assert abs(float(d.get(pprob, 1, F32)[0]) - p) < 1e-5
+        d.run("nemo_spec_guess", 1, 1024, [pl, u32(n), u32(2), pids, preal, pdraft, pprob, f32(p * p * 0.99), f32(1.0)])
+        assert int(d.get(preal, 2, np.int32)[1]) == (3 if want[2] else want[1])
+    print("  spec_begin, spec_guess: PASS")
+
+    # The trunk's choices and how many tokens stand.
+    vocab, rows, eos = 16384, 4, 2
+    cases = [([5, 6, 7], 4, 4), ([5, 6, 7], 3, 3), ([5, 9, 7], 4, 2), ([8, 6, 7], 4, 1), ([eos, 6, 7], 4, 1), ([5, 6, 7], 1, 1)]
+    for guess, real, count in cases:
+        tops = [5, 6, 7, 16383]
+        if guess[0] == eos:
+            tops[0] = eos
+        lg = rng.standard_normal((rows, vocab)).astype(F32)
+        for r, t in enumerate(tops):
+            lg[r, t] = 50.0
+        lg[3, 4096] = 50.0  # a tie across parts: the lowest id
+        tops[3] = 4096
+        part, ptok, pcount, pacc = d.zeros(rows * 4 * 8), d.zeros(rows * 8), d.zeros(4), d.zeros(8)
+        pr, pi = cu(d, real), d.put(np.array([1, *guess], np.int64), np.int64)
+        d.drv.launch(MOD, "nemo_spec_argmax", (4, rows, 1), (256, 1, 1), [d.put(lg, F32), pr, part, u32(vocab)])
+        d.run("nemo_spec_accept", 1, 32, [part, u32(4), pi, pr, ptok, pcount, pacc, u32(rows), ctypes.c_int32(eos)])
+        got = d.get(ptok, rows, np.int64).tolist()
+        assert int(d.get(pcount, 1, np.int32)[0]) == count and d.get(pacc, 2, np.int32).tolist() == [0, count], (guess, real, count)
+        assert got == tops[:count] + [0] * (rows - count), (got, tops, count)
+    print("  spec_argmax, spec_accept: PASS")
+
+    # The MTP layer's input and its residual steps.
+    dim, eps, vocab = 3072, 1e-5, 11
+    embed, before, hidden = bf(rng, vocab, dim), bf(rng, dim), bf(rng, 3, dim)
+    ne, nh = bf(rng, dim), bf(rng, dim)
+    ids = np.array([4, 10, 0], np.int64)
+    out = d.put(np.full((3, 2 * dim), 3.0, F32), BF16)
+    d.run("nemo_mtp_input", 3, 256, [d.put(ids, np.int64), cu(d, 2), d.put(embed, BF16), d.put(before, BF16), d.put(hidden, BF16), d.put(ne, BF16), d.put(nh, BF16), out, u32(dim), f32(eps)])
+    got = d.get(out, 6 * dim, BF16).reshape(3, 2 * dim)
+    prev = np.stack([before, hidden[0]])
+    want = np.concatenate([np.stack([rms(v, ne, eps) for v in embed[ids[:2]]]), np.stack([rms(v, nh, eps) for v in prev])], axis=1)
+    close_bf16("mtp_input", got[:2].ravel(), want.ravel())
+    assert (got[2] == 3.0).all(), "wrote a row that is not there"
+    x, a, b, w = bf(rng, 2, dim), bf(rng, 2, dim), bf(rng, 2, dim), bf(rng, dim)
+    for terms in (0, 1, 2):
+        px, po = d.put(x, BF16), d.zeros(2 * dim * 2)
+        d.run("nemo_add_norm", 2, 256, [px, d.put(a, BF16), d.put(b, BF16), d.put(w, BF16), po, u32(terms), u32(dim), f32(eps)])
+        add = [0, a.astype(F32), a.astype(F32) + b.astype(F32)][terms]
+        s = r16(x.astype(F32) + add)
+        close_bf16(f"add_norm sum, {terms} terms", d.get(px, 2 * dim, BF16), s.ravel(), min_exact=1.0, max_steps=0.0)
+        close_bf16(f"add_norm, {terms} terms", d.get(po, 2 * dim, BF16), np.stack([rms(v, w, eps) for v in s]).ravel())
 
 
 def check_groups(d: Dev, rng: np.random.Generator) -> None:
@@ -659,7 +785,7 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
     assert ok
 
     # Small expert records, same layout as the checkpoint's; records 0..4 in one buffer, the rest in another.
-    from test_nemo_moe_cpu import reference  # noqa: PLC0415
+    from test_nemo_moe_cpu import act, by_columns, fp4_matvec  # noqa: PLC0415
 
     latent, hidden, n_rec, k, tok = 256, 4096, 12, 5, 90
     n1, s1, n2 = hidden * latent // 2, hidden * latent // 32, latent * hidden // 2
@@ -695,12 +821,28 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
         d.drv.launch(MOD, "nemo_exp_w2", (latent // 256, batches, 1), (256, 1, 1), [ppool, porder, pbatch, phid, pyp, u32(latent), u32(hidden), u32(rec)])
         d.run("nemo_exp_sum", -(-tok * latent // 256), 256, [pyp, pslots, pw, py, u32(latent), u32(k), u32(stride), u32(tok)])
         got = d.get(py, tok * latent, F32).reshape(tok, latent)
-        want = np.zeros((tok, latent))
+        done = (slots[:, :k] >= 0).reshape(-1)
+        # The halves apart: a hidden value next to a rounding tie may go the other way, which is
+        # right for the first half but moves the second one's output by far more than its own error.
+        hid, part_of = d.get(phid, tok * k * hidden, BF16).reshape(-1, hidden), d.get(porder, tok * k, np.int32)
+        where = {int(p): i for i, p in enumerate(part_of[: int(done.sum())])}  # one part: hid is in batch order
+        want, want_hid, got_hid = np.zeros((tok, latent)), [], []
         for t in range(tok - 1):
-            want[t] = sum(float(w[t, j]) * reference(table[slots[t, j]], latent, hidden, x[t], quant) for j in range(k))
-        # FP32 sums of 4096 terms whose block scales span a factor of 64: the order of
-        # the sum shows at this level.
-        close_f32(f"exp_group/exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-4)
+            for j in range(k):
+                record, h = table[slots[t, j]], hid[where[t * k + j]]
+                v = act(fp4_matvec(record[:n1].reshape(hidden, -1), record[n1 : n1 + s1].reshape(hidden, -1), xin[t]).astype(F32))
+                want_hid.append(act_quant(v) if quant else v)
+                got_hid.append(h)
+                want[t] += float(w[t, j]) * fp4_matvec(record[n1 + s1 : n1 + s1 + n2].reshape(latent, -1), record[n1 + s1 + n2 :].reshape(latent, -1), h)
+        same = np.stack(got_hid) == np.stack(want_hid)
+        print(f"  exp_w1 quant={quant}: {100 * same.mean():.4f}% of the hidden values identical {'PASS' if same.mean() > 0.9999 else 'FAIL'}")
+        assert same.mean() > 0.9999
+        pflip, pyp2 = d.put(by_columns(table, latent, hidden), np.uint8), d.zeros(tok * k * latent * 4)
+        d.drv.launch(MOD, "nemo_exp_w2_cols", (latent // 256, batches, 1), (256, 1, 1), [pflip, porder, pbatch, phid, pyp2, u32(latent), u32(hidden), u32(rec)])
+        a, b = (d.get(p, tok * k * latent, F32).reshape(-1, latent)[done] for p in (pyp, pyp2))
+        assert a.tobytes() == b.tobytes(), "exp_w2_cols differs from exp_w2"
+        print(f"  exp_w2_cols quant={quant}: the bits of exp_w2: PASS")
+        close_f32(f"exp_group/exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-6)
         assert not got[tok - 1].any(), "the padding token produced output"
 
 
@@ -717,7 +859,7 @@ def main() -> int:
     rng = np.random.default_rng(2026)
     with CudaDriver(args.gpu) as drv:
         drv.load_cubin(MOD, Path(cubin))
-        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_index, test_moe, test_cache, test_q8, test_gpu_experts):
+        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_index, test_moe, test_cache, test_q8, test_keep_rollback, test_spec, test_gpu_experts):
             print(f"L0 {test.__name__}:")
             dev = Dev(drv)
             try:

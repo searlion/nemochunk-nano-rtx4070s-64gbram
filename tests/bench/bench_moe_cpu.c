@@ -28,10 +28,9 @@ typedef struct Args {
     const uint8_t* layer_bufs[MAX_BUFS];
     const float* io_x;
     const int32_t* io_ids;
-    const float* io_w;
     float* io_y;
     uint64_t watch_value;
-    uint32_t latent, hidden, top_k, num_experts, split_slot, split_records, flags, pad;
+    uint32_t latent, hidden, top_k, num_experts, split_slot[2], split_records[2], flags, tokens;
 } Args;
 
 typedef struct Pool {
@@ -132,8 +131,8 @@ int main(int argc, char** argv) {
         perror("open/mmap");
         return 1;
     }
-    static float x[LATENT], y[LATENT], w[TOP_K];
-    static int32_t ids[TOP_K];
+    static _Alignas(64) float x[LATENT], y[16 * LATENT];
+    static int32_t ids[16];
     Args a;
     memset(&a, 0, sizeof a);
     for (uint32_t l = 0; l < layers; ++l) {
@@ -141,14 +140,14 @@ int main(int argc, char** argv) {
     }
     a.io_x = x;
     a.io_ids = ids;
-    a.io_w = w;
     a.io_y = y;
     a.latent = LATENT;
     a.hidden = HIDDEN;
     a.top_k = TOP_K;
     a.num_experts = NUM_EXPERTS;
-    a.split_slot = 0xFFFFFFFFu;
-    a.flags = 1u;
+    a.split_slot[0] = a.split_slot[1] = 0xFFFFFFFFu;
+    a.flags = 1u | (getenv("BENCH_COLS") != NULL ? 2u : 0u);
+    a.tokens = 1u;
 
     g_pool.num = threads;
     for (uint32_t t = 1; t < threads; ++t) {
@@ -163,7 +162,8 @@ int main(int argc, char** argv) {
     ctx.parallel_for = pool_run;
     ctx.parallel_steal = pool_run;
 
-    // BENCH_TOPK / BENCH_POOL (environment): experts per call and how many distinct
+    // BENCH_COLS (environment): the file holds W2 by columns (profiles with expert_cols).
+    // BENCH_TOPK / BENCH_POOL: experts per call and how many distinct
     // experts to draw from. A pool equal to top_k keeps the weights cache-resident.
     const uint32_t top_k = getenv("BENCH_TOPK") != NULL ? (uint32_t)atoi(getenv("BENCH_TOPK")) : TOP_K;
     const uint32_t pool = getenv("BENCH_POOL") != NULL ? (uint32_t)atoi(getenv("BENCH_POOL")) : NUM_EXPERTS;
@@ -184,8 +184,7 @@ int main(int argc, char** argv) {
                 dup |= ids[j] == e;
             }
             if (!dup) {
-                ids[i] = e;
-                w[i++] = 0.316f;
+                ids[i++] = e;
             }
         }
         const uint32_t slot = c % layers;
@@ -207,7 +206,7 @@ int main(int argc, char** argv) {
     atomic_store(&g_pool.stop, 1);
     qsort(times, calls, sizeof(double), cmp_double);
     const double med = times[calls / 2u];
-    const double mb = (double)TOP_K * (double)RECORD_BYTES / 1e6;
+    const double mb = (double)top_k * (double)RECORD_BYTES / 1e6;
     printf("{\"threads\": %u, \"calls\": %u, \"layers\": %u, \"median_ms\": %.3f, \"p10_ms\": %.3f, \"p90_ms\": %.3f, \"gb_per_s\": %.1f, "
            "\"checksum\": %.6e}\n",
            threads, calls, layers, med, times[calls / 10u], times[calls * 9u / 10u], mb / med, checksum);
