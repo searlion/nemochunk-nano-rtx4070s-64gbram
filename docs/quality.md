@@ -66,6 +66,24 @@ What each one rules out:
 - **9** checks the input side: a prompt reaches the model as the same tokens
   Mistral's tooling would produce.
 
+## Second round: expert cache and one-byte dense weights
+
+Results in [the measurements](../results/2026-12-20-cache-and-q8.md).
+
+| Question | Check | Result |
+| :--- | :--- | :--- |
+| Can the output depend on what the expert cache holds? | GPU and CPU expert kernels compared bit for bit on synthetic and real experts (`tests/unit/test_expert_parity.py`) | 18 cases, all 1,105,920 outputs identical |
+| | `kern-edge test invariants`, forced cache eviction, full depth | logits identical |
+| Are the FP8 layers still exact in one-byte form? | `scripts/quantise_dense.py` compares every value with the definition | 1,082,130,432 values, 0 differences |
+| How much do the 8-bit layers move the output? | 5 blocks against the reference, `block0_agent_q8` | KL mean 0.0020 (0.0012 without), top token 24 of 24 |
+| | Full depth against the reference, 15 positions | KL mean 0.0061 (0.0060 without), top token 14 of 15 for both |
+| | GSM8K, first 50 | 49 of 50 (48 of 50 before this work) |
+| | Agent task and 25,713-token log question | both correct |
+
+`agent_q8` is not the reference's exact model: 189 of its matrices are
+rounded. On these samples the effect is within the spread between builds, but
+the samples are small (15 positions, 50 questions).
+
 ## A defect these checks found
 
 Test 5 first failed: two identical runs disagreed. The cause was a race in the

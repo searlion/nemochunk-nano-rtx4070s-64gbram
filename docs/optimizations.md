@@ -15,6 +15,9 @@ them and how the weights get there.
 
 ## Nothing about the model was changed
 
+This section is about every profile except `agent_q8`, which is described
+under "Second round" below.
+
 No weight was altered, pruned, re-quantised or approximated. The experts are
 read in the checkpoint's own 4-bit format, one copy, in place. Every change
 below moves work to a different processor, groups it differently, or reorders
@@ -70,6 +73,44 @@ scoring that picks which earlier tokens to attend to at long context (28 ms to
 **7. 2,048-token chunks.** Same idea as step 3. It needs about 480 MiB more
 VRAM and leaves about 500 MiB free, so it is a separate profile rather than the
 default.
+
+## Second round
+
+**A VRAM cache of hot experts (all `agent` profiles).** Writing one token
+evaluates 280 routed experts. They used to run on the CPU, and the GPU waited
+for them 28 times a token. Now the most used experts are also kept in VRAM
+(512 on `agent`, 1,280 on `agent_q8`) and the GPU evaluates those itself; the
+CPU gets the rest. A per-expert use count, halved every 64 tokens, decides
+what is kept; at most two experts per layer are swapped in per token. With 512
+slots 43% of evaluations stay on the GPU; the use counts put 1,280 slots at
+about two thirds (the CPU's share of a token fell from 18 ms to 6 ms).
+
+For this to be safe, an expert must give the same bits on either processor:
+otherwise the output would depend on what happens to be cached. The GPU
+kernels were rewritten to add in exactly the CPU kernel's order (16 partial
+sums a row, four accumulators each, fused multiply-adds, a fixed reduction),
+and the activation uses the same operations and constants. A test compares
+them bit for bit; `kern-edge`'s forced-eviction check confirms the logits do
+not move when the cache is emptied.
+
+**One-byte dense weights (`agent_q8` only).** Every token reads all 7.8 GiB of
+dense weights, which is 20 ms at this GPU's memory speed. `agent_q8` stores
+them as one byte a value plus one exponent byte per 32:
+
+- the 84 matrices the reference serves in FP8 keep their FP8 codes. This is
+  exact, and checked value by value when the file is written;
+- the 189 matrices the reference keeps in BF16 become 8-bit integers with a
+  power-of-two scale per 32 values. This rounds: 0.83% relative error.
+
+A new kernel multiplies a token's vector with the bytes directly. Prompt
+chunks expand each matrix to BF16 (exactly) just before cuBLASLt uses it. The
+3.6 GiB this frees holds 768 more cached experts and the working memory of
+4,096-token chunks.
+
+Not done: speculative decoding with the model's multi-token-prediction head,
+and evaluating a chunk's experts on tensor cores. The second needs one
+matrix product per expert with a size known only at run time; no way was found
+to express that in a static `kern-edge` plan.
 
 ## Changes that matter for agents but are not in the table
 

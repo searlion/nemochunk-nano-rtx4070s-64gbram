@@ -17,15 +17,21 @@ Measured on an RTX 4070 SUPER + Ryzen 5 7600 + 64 GB DDR5
 [speed-up](docs/speedup.md), [what was changed](docs/optimizations.md) and
 [the quality checks](docs/quality.md)):
 
-| | |
-| :--- | :--- |
-| Reading new prompt tokens (files, tool results) | 360-390 tokens/s |
-| Writing tokens | 34 tokens/s |
-| Context | 32,768 tokens |
-| A turn that adds 50 tokens to an 18.5k-token conversation | 1.4 s |
-| A turn that reads an 18,000-token tool result | 49 s |
-| Load | about 30 s warm, about 55 s cold |
-| Memory while running | 11.3 GiB VRAM, 47 GiB RAM (pinned) |
+| | `agent` (exact weights) | `agent_q8` (8-bit dense weights) |
+| :--- | :--- | :--- |
+| Reading new prompt tokens (files, tool results) | 334 tokens/s | 417 tokens/s |
+| Writing tokens | 39 tokens/s | 51 tokens/s |
+| Context | 32,768 tokens | 32,768 tokens |
+| A turn that adds 50 tokens to an 18.5k-token conversation | 1.4 s (before the expert cache) | 1.3 s |
+| A turn that reads an 18,000-token tool result | 49 s (before the expert cache) | 37 s |
+| Load | about 30 s warm, about 55 s cold | about 30 s warm |
+| Memory while running | 11.6 GiB VRAM, 47 GiB RAM (pinned) | 11.7 GiB VRAM, 47 GiB RAM (pinned) |
+
+`agent` serves the checkpoint's weights as they are. `agent_q8` rounds the
+dense matrices the reference keeps in BF16 to 8-bit integers (0.83% relative
+error; the FP8 ones are stored exactly) and uses the VRAM that frees for a
+larger expert cache and 4,096-token chunks:
+[measurements](results/2026-12-20-cache-and-q8.md).
 
 ## What you need
 
@@ -77,6 +83,24 @@ python scripts/gen.py --machine machine.toml --profile agent --checkpoint "$NEMO
 
 The last command should print a line starting with `Verified:`. It writes
 `kern-edge.toml`, which is what `--target agent` below refers to.
+
+Optional, for the faster `agent_q8` profile (4 GiB and a second 51 GiB cache
+on disk, about 9 minutes):
+
+```bash
+python scripts/gen.py --machine machine.toml --profile agent_q8 --checkpoint "$NEMO_CKPT" --no-verify
+python scripts/quantise_dense.py --manifest artifacts/manifests/*/agent_q8.json \
+  --checkpoint "$NEMO_CKPT" --out "$KERN_EDGE_SPILL_DIR/ckpt-q8"
+python scripts/gen.py --machine machine.toml --profile agent_q8 --checkpoint "$KERN_EDGE_SPILL_DIR/ckpt-q8" --no-verify
+kern-edge pack --manifest artifacts/manifests/*/agent_q8.json --weights "$KERN_EDGE_SPILL_DIR/ckpt-q8" \
+  --out "$KERN_EDGE_SPILL_DIR/kew-agent-q8" --all --machine machine.toml
+python scripts/gen.py --machine machine.toml --profile agent_q8 --checkpoint "$KERN_EDGE_SPILL_DIR/ckpt-q8" \
+  --kew-cache "$KERN_EDGE_SPILL_DIR/kew-agent-q8" --write-config
+```
+
+`quantise_dense.py` prints how many values it stored exactly and the rounding
+error of the rest. Then use `--target agent_q8` wherever the text below says
+`--target agent`.
 
 Keep the checkpoint directory: the runtime checks the cache against it at every
 start.
@@ -148,15 +172,16 @@ Bind the ports to `127.0.0.1` as shown; neither process has authentication.
 ## Profiles
 
 `--target <name>`; generate each with `scripts/gen.py --profile <name>` as in
-step 4. The four full-size profiles share the one cache.
+step 4. The four full-size profiles other than `agent_q8` share the one cache.
 
 | Profile | Use |
 | :--- | :--- |
-| `agent` | Default. Experts pinned in RAM, prompts read in 1,024-token chunks on the GPU, 32k context. |
+| `agent` | Default. Experts pinned in RAM with the 512 most used cached in VRAM, prompts read in 1,024-token chunks on the GPU, 32k context. |
+| `agent_q8` | Dense weights one byte a value, 1,280 cached experts, 4,096-token chunks: reads 25% and writes 30% faster than `agent`. Not the reference's exact weights; peaks at 11.7 GiB VRAM. |
 | `agent_2k` | 2,048-token chunks: reads about 30% faster, peaks at 11.8 GiB VRAM. Only if nothing else needs the GPU's last 500 MiB. |
 | `default` | No pinned RAM (experts read through the page cache), one token at a time, 4k context. Reads prompts at 25-35 tokens/s. |
 | `agent_seq` | `agent` without chunked reading; the reference the chunked path is checked against. |
-| `block0`, `block0_exact`, `block0_agent` | First 5 blocks only, for checks against the NumPy oracle. |
+| `block0`, `block0_exact`, `block0_agent`, `block0_agent_q8` | First 5 blocks only, for checks against the NumPy oracle. |
 
 ## How it fits
 
@@ -223,9 +248,10 @@ tokens as ranked by each layer's indexer, as the reference implementation does.
 python scripts/check.py --strict-lint
 python -B -m unittest discover -s tests/scripts -p 'test_*.py'
 
-# Kernels against NumPy
+# Kernels against NumPy, and GPU against CPU experts bit for bit
 python tests/unit/test_nemo_core.py
 python tests/unit/test_nemo_moe_cpu.py --ckpt "$NEMO_CKPT"
+python tests/unit/test_expert_parity.py --ckpt "$NEMO_CKPT"
 
 # Tokenizer and chat template against mistral_common (token-exact)
 uv run --no-project --with mistral-common --with "tokenizers==0.22.1" \

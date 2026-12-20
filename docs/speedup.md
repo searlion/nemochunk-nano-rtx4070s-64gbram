@@ -31,6 +31,22 @@ same 3,622-token prompt, greedy decoding.
 The baseline's reading speed is a range because it reads expert weights through
 the operating system's file cache, which varies from run to run.
 
+### Second round: expert cache and one-byte dense weights
+
+Measured after the table above, same prompt
+([measurements](../results/2026-12-20-cache-and-q8.md)).
+
+| | Optimised (above) | `agent` now | `agent_q8` |
+| :--- | ---: | ---: | ---: |
+| Reading | 360 tokens/s | 334 tokens/s | 417 tokens/s |
+| Writing | 34 tokens/s | 39 tokens/s | 51 tokens/s |
+| 18,000-token tool result | 48.7 s | not rerun | 37.3 s |
+| 25,713-token log question | 71.5 s | not rerun | 54.5 s |
+
+`agent` still serves the checkpoint's exact weights; it writes faster and
+reads slightly slower than before. `agent_q8` does not serve the exact
+weights: say "8-bit dense weights" whenever its numbers are quoted.
+
 ## What it means for an agent
 
 Agent sessions are dominated by reading: each tool result is new prompt text,
