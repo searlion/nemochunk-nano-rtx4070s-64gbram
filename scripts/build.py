@@ -130,6 +130,39 @@ def resolve_forbidden_sass(forbidden_cfg: dict[str, Any], arch: str) -> list[str
     return []
 
 
+_PTX_FILE_RE = re.compile(r'^([ \t]*\.file[ \t]+\d+[ \t]+")([^"]*)(")', re.MULTILINE)
+
+
+def virtualize_ptx_files(ptx_text: str, root_prefix: str) -> str:
+    """Rewrite PTX `.file` paths to names that exist nowhere, so the `.cubin` is the same in every clone.
+
+    `ptxas` writes each named file's path, modification time and size into the
+    `-lineinfo` line table. A source in the repository becomes `<repo>/<relpath>`
+    and a toolkit header `<cuda>/<path from targets/ or include/>`: the paths
+    stay readable, and with nothing to stat the time and size fields are zero.
+    """
+
+    def fix(m: re.Match[str]) -> str:
+        path = m.group(2)
+        if path.startswith("<"):
+            return m.group(0)
+        if path.startswith(root_prefix):
+            path = "<repo>/" + path[len(root_prefix) :]
+        elif not path.startswith("/"):
+            path = "<repo>/" + path
+        else:
+            for marker in ("/targets/", "/include/"):
+                at = path.rfind(marker)
+                if at >= 0:
+                    path = "<cuda>" + path[at:]
+                    break
+            else:
+                path = "<abs>/" + path.rsplit("/", 1)[-1]
+        return m.group(1) + path + m.group(3)
+
+    return _PTX_FILE_RE.sub(fix, ptx_text)
+
+
 def extract_stage2_asm_flags(flags: list[str]) -> list[str]:
     """Propagate optimization, register, ptxas, math, and cache flags to stage-2 `nvcc -cubin`."""
     asm_flags: list[str] = []
@@ -509,16 +542,8 @@ def build_cuda_module(
         ptxas_log.write_text(proc1.stderr, encoding="utf-8")
         raise RuntimeError(f"nvcc -ptx failed for `{name}`:\n{proc1.stdout}\n{proc1.stderr}")
 
-    # Strip absolute repo-root prefix from PTX `.file` directives so `-lineinfo`
-    # cubin hashes remain independent of clone or worktree location.
-    root_prefix = str(ROOT.resolve()) + "/"
     ptx_text = out_ptx.read_text(encoding="utf-8", errors="surrogateescape")
-    ptx_clean = re.sub(
-        r'^([ \t]*\.file[ \t]+\d+[ \t]+")' + re.escape(root_prefix),
-        r"\1",
-        ptx_text,
-        flags=re.MULTILINE,
-    )
+    ptx_clean = virtualize_ptx_files(ptx_text, str(ROOT.resolve()) + "/")
     if ptx_clean != ptx_text:
         out_ptx.write_text(ptx_clean, encoding="utf-8", errors="surrogateescape")
 

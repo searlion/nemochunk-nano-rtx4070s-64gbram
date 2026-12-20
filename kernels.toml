@@ -63,7 +63,7 @@ entries = [
     "combine_layer",
     "copy_output",
 ]
-sha256 = { sm_89 = "8368fae16109f48715f6cfd6939899b04d74f20e0f2684e1c643587c625fcb06" }
+sha256 = { sm_89 = "ce8b2947b8b72b85002cc9a7add9221932445d992b636ab58fe5837b52165572" }
 
 [cpu_kernels.example_cpu]
 source = "kernels/cpu/example_cpu.c"
@@ -105,4 +105,4 @@ entries = [
     "nemo_exp_sum",
     "nemo_gather_last",
 ]
-sha256 = { sm_89 = "04d5ecdc181bda515da90ee07a28fc68c7b708db0d26f2d3c0a29f5522b9b7d1" }
+sha256 = { sm_89 = "c7d39580af14e47e385f7df5b6258c70231e21e36ccb00882d3f91dd0747d4d1" }

@@ -193,6 +193,29 @@ class TestBuildScript(unittest.TestCase):
 
         self.assertEqual(hashes[0], hashes[1], msg="CPU .so SHA-256 must be reproducible across clone paths")
 
+    def test_ptx_file_paths_are_virtual(self) -> None:
+        ptx = (
+            '\t.file\t1 "/work/clone-a/kernels/cuda/k.cu"\n'
+            '\t.file\t2 "kernels/cuda/inc/h.cuh"\n'
+            '\t.file\t3 "/usr/local/cuda-13.0/bin/../targets/x86_64-linux/include/sm_30_intrinsics.hpp", 1, 2\n'
+            '\t.file\t4 "/opt/other/include/x/y.h"\n'
+            '\t.file\t5 "/odd/place.h"\n'
+            '\t.loc\t1 3 0\n'
+        )
+        out = build_mod.virtualize_ptx_files(ptx, "/work/clone-a/")
+        self.assertEqual(
+            out,
+            '\t.file\t1 "<repo>/kernels/cuda/k.cu"\n'
+            '\t.file\t2 "<repo>/kernels/cuda/inc/h.cuh"\n'
+            '\t.file\t3 "<cuda>/targets/x86_64-linux/include/sm_30_intrinsics.hpp", 1, 2\n'
+            '\t.file\t4 "<cuda>/include/x/y.h"\n'
+            '\t.file\t5 "<abs>/place.h"\n'
+            '\t.loc\t1 3 0\n',
+        )
+        # The same sources in another clone give the same text, and a second pass changes nothing.
+        self.assertEqual(build_mod.virtualize_ptx_files(ptx.replace("clone-a", "clone-b"), "/work/clone-b/"), out)
+        self.assertEqual(build_mod.virtualize_ptx_files(out, "/work/clone-a/"), out)
+
 
 if __name__ == "__main__":
     unittest.main()
