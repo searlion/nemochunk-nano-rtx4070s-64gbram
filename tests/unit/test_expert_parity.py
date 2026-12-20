@@ -5,9 +5,9 @@ The decode step evaluates the experts whose records are in the VRAM cache on
 the GPU and the others on the CPU worker. What the model writes must not depend
 on which records happen to be cached, so the two kernels are required to agree
 exactly, not within a tolerance. This drives `nemo_exp_w1_one` / `nemo_exp_w2_one`
-(one pair per block row, the decode path) and `nemo_exp_w1` / `nemo_exp_w2`
-(batches of pairs, the prompt path) against `nemo_moe_routed` on the same
-records and inputs and compares the outputs as raw bits.
+against `nemo_moe_routed` on the same records and inputs, with the pool in one
+and in two buffers, and compares the outputs as raw bits. (A prompt chunk does
+all its experts on the GPU, with kernels that sum in another order.)
 
 Synthetic records always; with `--ckpt DIR` (or `NEMO_CKPT`) real ones too.
 """
@@ -39,27 +39,21 @@ STRIDE = 16
 MAX_TOKENS = 8  # tokens one CPU call takes
 
 
-def gpu_pairs(d: Dev, records: np.ndarray, x: np.ndarray, slots: np.ndarray, latent: int, hidden: int, quant: bool, batched: bool, threads: int = 512) -> np.ndarray:
-    """Outputs [tokens, top_k, latent] of the pairs with a slot >= 0, from the pool `records`."""
+def gpu_pairs(d: Dev, records: np.ndarray, x: np.ndarray, slots: np.ndarray, latent: int, hidden: int, quant: bool, base: int) -> np.ndarray:
+    """Outputs [tokens, top_k, latent] of the pairs, from the pool `records` with its slots from `base` on in a second buffer."""
     tokens, top_k = slots.shape
     rec = records.shape[1]
     table = np.full((tokens, STRIDE), -1, np.int32)
     table[:, :top_k] = slots
     xin = act_quant(x) if quant else x  # the GPU kernels take the latent already quantised
-    ppool, pslot, px = d.put(records, np.uint8), d.put(table, np.int32), d.put(xin, BF16)
+    parts = [d.put(records[:base], np.uint8), d.put(records[base:], np.uint8)]
+    pool = [*parts, parts[1], d.put(table, np.int32)]
     phid, pyp = d.zeros(tokens * top_k * hidden * 2), d.zeros(tokens * top_k * latent * 4)
-    mode = u32(2 if quant else 0)
-    if batched:
-        batches = -(-tokens * top_k // 8) + len(records)
-        porder, pbatch = d.zeros(tokens * top_k * 4), d.zeros((batches + 1) * 16)
-        d.run("nemo_exp_group", 1, 1024, [pslot, porder, pbatch, u32(len(records)), u32(top_k), u32(STRIDE), u32(tokens)])
-        d.drv.launch(MOD, "nemo_exp_w1", (hidden // 32, batches, 1), (threads, 1, 1), [ppool, porder, pbatch, px, phid, u32(latent), u32(hidden), u32(top_k), mode, u32(rec)])
-        d.drv.launch(MOD, "nemo_exp_w2", (latent * 16 // threads, batches, 1), (threads, 1, 1), [ppool, porder, pbatch, phid, pyp, u32(latent), u32(hidden), u32(rec)])
-    else:
-        d.drv.launch(MOD, "nemo_exp_w1_one", (hidden // 32, tokens * top_k, 1), (512, 1, 1), [ppool, pslot, px, phid, u32(latent), u32(hidden), u32(top_k), mode, u32(rec), u32(STRIDE)])
-        d.drv.launch(MOD, "nemo_exp_w2_one", (latent // 32, tokens * top_k, 1), (512, 1, 1), [ppool, pslot, phid, pyp, u32(latent), u32(hidden), u32(top_k), u32(rec), u32(STRIDE)])
+    tail = [u32(rec), u32(STRIDE), u32(base)]
+    d.drv.launch(MOD, "nemo_exp_w1_one", (hidden // 32, tokens * top_k, 1), (512, 1, 1), [*pool, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(top_k), u32(2 if quant else 0), *tail])
+    d.drv.launch(MOD, "nemo_exp_w2_one", (latent // 32, tokens * top_k, 1), (512, 1, 1), [*pool, phid, pyp, u32(latent), u32(hidden), u32(top_k), *tail])
     out = d.get(pyp, tokens * top_k * latent, F32).reshape(tokens, top_k, latent)
-    d.release(7 if batched else 5)
+    d.release(6)
     return out
 
 
@@ -70,12 +64,12 @@ def compare(name: str, d: Dev, runner: CpuAbiRunner, bufs: list[int], split: tup
     slots = np.searchsorted(uniq, ids).astype(np.int32)
     for quant in (True, False):
         cpu = np.concatenate([call_kernel(runner, bufs, 0, x[t : t + MAX_TOKENS], ids[t : t + MAX_TOKENS], latent, hidden, n_exp, split[0], split[1], quant) for t in range(0, tokens, MAX_TOKENS)])
-        for batched, threads in ((False, 512), (True, 512), (True, 256)):
-            gpu = gpu_pairs(d, records, x, slots, latent, hidden, quant, batched, threads)
+        for base in (len(records), len(records) // 2):
+            gpu = gpu_pairs(d, records, x, slots, latent, hidden, quant, base)
             same = gpu.view(np.uint32) == cpu.view(np.uint32)
             worst = float(np.abs(gpu.astype(np.float64) - cpu).max())
             ok = bool(same.all())
-            kind = f"batched, {threads}-thread blocks" if batched else "one pair per block"
+            kind = "one pool buffer" if base == len(records) else "two pool buffers"
             print(f"  {name}, quant={quant}, GPU {kind}: {int(same.sum())}/{same.size} values bit-identical (largest difference {worst:.3g}) {'PASS' if ok else 'FAIL'}")
             assert ok, name
 

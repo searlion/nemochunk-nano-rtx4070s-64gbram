@@ -1483,6 +1483,7 @@ def main(argv: list[str] | None = None) -> None:
             dsa_topk=int(profile_cfg["dsa_topk"]) if "dsa_topk" in profile_cfg else None,
             cache_slots=int(profile_cfg.get("expert_cache_slots", 0)),
             dense_q8=dense_q8,
+            fetch_ahead=bool(profile_cfg.get("fetch_ahead", False)),
         )
     else:
         manifest = generate_starter_manifest(
