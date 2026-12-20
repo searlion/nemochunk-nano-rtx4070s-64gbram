@@ -379,6 +379,69 @@ __device__ __forceinline__ const int32_t* dsa_rows(const int32_t* position, cons
     return rows;
 }
 
+// The E4M3 code of a value that is one (|v| <= 448): sign, exponent, mantissa.
+// Inverse of q8_value(code, 0), negative zero included.
+__device__ __forceinline__ uint32_t e4m3_code(float v) {
+    const uint32_t s = (__float_as_uint(v) >> 24) & 128u;
+    const float a = fabsf(v);
+    if (a < 0x1p-6f) {
+        return s | static_cast<uint32_t>(a * 512.0f); // subnormal: m * 2^-9
+    }
+    const uint32_t u = __float_as_uint(a);
+    return s | (((u >> 23) - 120u) << 3) | ((u >> 20) & 7u);
+}
+
+// Two E4M3 codes (low byte first) as floats; exact.
+__device__ __forceinline__ float2 e4m3x2(uint32_t two) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two & 0xFFFFu)));
+    float a, b;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(a) : "h"(static_cast<unsigned short>(h2 & 0xFFFFu)));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(b) : "h"(static_cast<unsigned short>(h2 >> 16)));
+    return make_float2(a, b);
+#else
+    return make_float2(q8_value(two & 255u, 0u), q8_value((two >> 8) & 255u, 0u));
+#endif
+}
+
+// A cached K or V row of 256 values. In BF16, or as the bytes of the
+// reference's FP8 cache row: 256 E4M3 codes, then the exponent byte of the
+// power-of-two scale of each 128 values (14 bytes of padding). A value read
+// from bytes is bf16(code * scale), the very number the BF16 form stores, so
+// either form gives the attention kernels the same bits.
+constexpr uint32_t kKvDim = 256u;
+constexpr uint32_t kKvRowBytes = kKvDim + 16u;
+
+template <bool kBytes> struct KvRow;
+
+template <> struct KvRow<false> {
+    const uint16_t* p;
+    __device__ __forceinline__ KvRow(const void* cache, uint32_t row)
+        : p(static_cast<const uint16_t*>(cache) + static_cast<size_t>(row) * kKvDim) {}
+    __device__ __forceinline__ float4 get4(uint32_t c) const { return bf4(*reinterpret_cast<const uint2*>(p + c)); }
+};
+
+template <> struct KvRow<true> {
+    const uint8_t* p;
+    uint32_t e0, e1;
+    __device__ __forceinline__ KvRow(const void* cache, uint32_t row)
+        : p(static_cast<const uint8_t*>(cache) + static_cast<size_t>(row) * kKvRowBytes), e0(p[kKvDim]),
+          e1(p[kKvDim + 1u]) {}
+    __device__ __forceinline__ float4 get4(uint32_t c) const {
+        const uint32_t codes = *reinterpret_cast<const uint32_t*>(p + c);
+        const uint32_t e = c < 128u ? e0 : e1;
+        const float s = __uint_as_float(e << 23);
+        const float2 a = e4m3x2(codes);
+        const float2 b = e4m3x2(codes >> 16);
+        float4 v = make_float4(a.x * s, a.y * s, b.x * s, b.y * s);
+        if (e < 10u) { // products below the normal range: round as the BF16 store did
+            v = make_float4(round_bf(v.x), round_bf(v.y), round_bf(v.z), round_bf(v.w));
+        }
+        return v;
+    }
+};
+
 // ---- Routed experts of a prompt chunk ------------------------------------
 //
 // A chunk evaluates an expert for many tokens, as a matrix product: a block of
@@ -398,14 +461,28 @@ __device__ __forceinline__ float fp4_tiny(uint32_t nib) {
     return __uint_as_float(((nib & 7u) << 22) | ((nib & 8u) << 28));
 }
 
-// acc[j][i] = sum_c W[row i of this thread][c] * in[pair j of this thread][c].
+// One m16n8k16 tensor-core product: c += a b, BF16 inputs, F32 sums.
+__device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+constexpr uint32_t kTileStride = kTileCols + 8u; // BF16 values per shared row: 32 columns and padding
+
+// acc[m][t][r]: sums over the columns of W[row] * in[pair] on the tensor cores, for
+// the warp's 32 rows (m = 16-row half) and the block's pairs (t = group of 8):
+// rows warp * 32 + m * 16 + lane / 4 (+ 8 for r >= 2), pair t * 8 + (lane % 4) * 2 + r % 2.
+// Weights (FP4 times a power of two) and inputs are exact in BF16; the products are
+// exact and summed in F32, in the tensor cores' order.
 // `w`, `s`: packed weights and scales; `in`: one row per token (`top_k` pairs a
 // token) if kByToken, else one per pair in the order of the batch. With kCols the
-// weights lie by columns of `rows` (see nemo_exp_w2_cols_one); the sums are the same.
+// weights lie by columns of `rows` (see nemo_exp_w2_cols_one).
 template <bool kByToken, bool kCols>
 __device__ __forceinline__ void exp_tile(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t cols,
                                          const uint16_t* in, const int32_t* pairs, uint32_t n, uint32_t top_k,
-                                         float (*ws)[kTileRows], float (*xs)[kTilePairs], float (*acc)[8]) {
+                                         uint16_t (*ws)[kTileStride], uint16_t (*xs)[kTileStride], float (*acc)[8][4]) {
     const uint32_t tid = threadIdx.x;
     const uint32_t row = blockIdx.x * kTileRows + tid;
     const uint8_t* wr = w + static_cast<size_t>(row) * (cols / 2u);
@@ -418,17 +495,18 @@ __device__ __forceinline__ void exp_tile(const uint8_t* w, const uint8_t* s, uin
     }
     const uint32_t lane = tid % 32u;
     const uint32_t grp = tid / 32u;
-    const bool active = grp * 8u < n;
-    for (uint32_t j = 0; j < 8u; ++j) {
-        for (uint32_t i = 0; i < 8u; ++i) {
-            acc[j][i] = 0.0f;
+    const uint32_t g = lane / 4u;
+    const uint32_t q2 = (lane % 4u) * 2u;
+    const uint32_t groups = n < kTilePairs ? (n + 7u) / 8u : 8u;
+#pragma unroll
+    for (uint32_t m = 0; m < 2u; ++m) {
+#pragma unroll
+        for (uint32_t p = 0; p < 8u; ++p) {
+            acc[m][p][0] = acc[m][p][1] = acc[m][p][2] = acc[m][p][3] = 0.0f;
         }
     }
     if (xr == nullptr) {
-#pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            xs[xk + i][xp] = 0.0f;
-        }
+        *reinterpret_cast<uint4*>(&xs[xp][xk]) = make_uint4(0u, 0u, 0u, 0u);
     }
     for (uint32_t c = 0; c < cols; c += kTileCols) {
         // 32 weights a thread: of its row, or of 32 rows in one of the columns.
@@ -441,6 +519,7 @@ __device__ __forceinline__ void exp_tile(const uint8_t* w, const uint8_t* s, uin
             xv = *reinterpret_cast<const uint4*>(xr + c);
         }
         const uint32_t vv[4] = {v.x, v.y, v.z, v.w};
+        uint32_t packed[16];
 #pragma unroll
         for (uint32_t q = 0; q < 4u; ++q) {
             uint2 sv = make_uint2(0u, 0u);
@@ -453,35 +532,43 @@ __device__ __forceinline__ void exp_tile(const uint8_t* w, const uint8_t* s, uin
                 const float wt = fp4_tiny(vv[q] >> (4u * i)) * 0x1p126f;
                 if (kCols) {
                     const uint32_t e = ((i < 4u ? sv.x : sv.y) >> (8u * (i % 4u))) & 255u;
-                    ws[lane][grp * 32u + q * 8u + i] = wt * (fp4_block_scale(e) * 2.0f);
+                    ws[grp * 32u + q * 8u + i][lane] =
+                        static_cast<uint16_t>(__float_as_uint(wt * (fp4_block_scale(e) * 2.0f)) >> 16);
                 } else {
-                    ws[q * 8u + i][tid] = wt * sc;
+                    const uint32_t h = __float_as_uint(wt * sc) >> 16; // exact: at most two significant bits
+                    packed[q * 4u + i / 2u] = (i % 2u) == 0u ? h : packed[q * 4u + i / 2u] | (h << 16);
                 }
             }
         }
-        if (xr != nullptr) {
-            const uint32_t xx[4] = {xv.x, xv.y, xv.z, xv.w};
+        if (!kCols) {
+            uint4* dst = reinterpret_cast<uint4*>(&ws[tid][0]);
 #pragma unroll
             for (uint32_t q = 0; q < 4u; ++q) {
-                xs[xk + 2u * q][xp] = __uint_as_float(xx[q] << 16);
-                xs[xk + 2u * q + 1u][xp] = __uint_as_float(xx[q] & 0xFFFF0000u);
+                dst[q] = make_uint4(packed[4u * q], packed[4u * q + 1u], packed[4u * q + 2u], packed[4u * q + 3u]);
             }
         }
+        if (xr != nullptr) {
+            *reinterpret_cast<uint4*>(&xs[xp][xk]) = xv;
+        }
         __syncthreads();
-        if (active) {
-            for (uint32_t k = 0; k < kTileCols; ++k) {
-                const float4 wa = *reinterpret_cast<const float4*>(&ws[k][lane * 8u]);
-                const float4 wb = *reinterpret_cast<const float4*>(&ws[k][lane * 8u + 4u]);
-                const float4 xa = *reinterpret_cast<const float4*>(&xs[k][grp * 8u]);
-                const float4 xb = *reinterpret_cast<const float4*>(&xs[k][grp * 8u + 4u]);
-                const float wk[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
-                const float xk8[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
 #pragma unroll
-                for (uint32_t j = 0; j < 8u; ++j) {
+        for (uint32_t k = 0; k < kTileCols; k += 16u) {
+            uint32_t a[2][4];
 #pragma unroll
-                    for (uint32_t i = 0; i < 8u; ++i) {
-                        acc[j][i] = fmaf(wk[i], xk8[j], acc[j][i]);
-                    }
+            for (uint32_t m = 0; m < 2u; ++m) {
+                const uint32_t r0 = grp * 32u + m * 16u + g;
+                a[m][0] = *reinterpret_cast<const uint32_t*>(&ws[r0][k + q2]);
+                a[m][1] = *reinterpret_cast<const uint32_t*>(&ws[r0 + 8u][k + q2]);
+                a[m][2] = *reinterpret_cast<const uint32_t*>(&ws[r0][k + q2 + 8u]);
+                a[m][3] = *reinterpret_cast<const uint32_t*>(&ws[r0 + 8u][k + q2 + 8u]);
+            }
+#pragma unroll
+            for (uint32_t p = 0; p < 8u; ++p) {
+                if (p < groups) {
+                    const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(&xs[p * 8u + g][k + q2]),
+                                           *reinterpret_cast<const uint32_t*>(&xs[p * 8u + g][k + q2 + 8u])};
+                    mma_bf16(acc[0][p], a[0], b);
+                    mma_bf16(acc[1][p], a[1], b);
                 }
             }
         }
@@ -493,7 +580,8 @@ __device__ __forceinline__ void exp_tile(const uint8_t* w, const uint8_t* s, uin
 template <bool kCols>
 __device__ __forceinline__ void exp_w2_batch(const uint8_t* pool, const int32_t* order, const int32_t* batch,
                                              const uint16_t* hid, float* ypair, uint32_t latent, uint32_t hidden,
-                                             uint32_t rec_bytes, float (*ws)[kTileRows], float (*xs)[kTilePairs]) {
+                                             uint32_t rec_bytes, uint16_t (*ws)[kTileStride],
+                                             uint16_t (*xs)[kTileStride]) {
     if (blockIdx.y >= static_cast<uint32_t>(batch[0])) {
         return;
     }
@@ -502,19 +590,24 @@ __device__ __forceinline__ void exp_w2_batch(const uint8_t* pool, const int32_t*
     const uint32_t n = static_cast<uint32_t>(b[2]);
     const uint8_t* w2 = pool + static_cast<size_t>(b[0]) * rec_bytes + static_cast<size_t>(hidden) * (latent / 2u) +
                         static_cast<size_t>(hidden) * (latent / 32u);
-    float acc[8][8];
+    float acc[2][8][4];
     exp_tile<false, kCols>(w2, w2 + static_cast<size_t>(latent) * (hidden / 2u), latent, hidden,
                            hid + static_cast<size_t>(b[3]) * hidden, pairs, n, 1u, ws, xs, acc);
-    const uint32_t row = blockIdx.x * kTileRows + (threadIdx.x % 32u) * 8u;
-    const uint32_t first = (threadIdx.x / 32u) * 8u;
+    const uint32_t lane = threadIdx.x % 32u;
+    const uint32_t row = blockIdx.x * kTileRows + (threadIdx.x / 32u) * 32u + lane / 4u;
 #pragma unroll
-    for (uint32_t j = 0; j < 8u; ++j) {
-        if (first + j >= n) {
-            break;
+    for (uint32_t p = 0; p < 8u; ++p) {
+#pragma unroll
+        for (uint32_t e = 0; e < 2u; ++e) {
+            const uint32_t j = p * 8u + (lane % 4u) * 2u + e;
+            if (j < n) {
+                float* out = ypair + static_cast<size_t>(pairs[j]) * latent + row;
+                out[0] = acc[0][p][e];
+                out[8] = acc[0][p][2u + e];
+                out[16] = acc[1][p][e];
+                out[24] = acc[1][p][2u + e];
+            }
         }
-        float4* out = reinterpret_cast<float4*>(ypair + static_cast<size_t>(pairs[first + j]) * latent + row);
-        out[0] = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
-        out[1] = make_float4(acc[j][4], acc[j][5], acc[j][6], acc[j][7]);
     }
 }
 
@@ -1206,15 +1299,48 @@ __global__ void nemo_dsa_append(const uint16_t* kv, uint16_t* kcache, uint16_t* 
     }
 }
 
+// The same into a cache of byte rows (see KvRow): always FP8.
+__global__ void nemo_dsa_append8(const uint16_t* kv, uint8_t* kcache, uint8_t* vcache, const int32_t* position,
+                                 uint32_t hd, uint32_t max_ctx, uint32_t stride, const int32_t* cu_seqlens) {
+    const uint32_t groups = hd / 128u;
+    const uint32_t g = threadIdx.x;
+    const uint32_t tok = blockIdx.x;
+    if (g >= 2u * groups || tok >= static_cast<uint32_t>(cu_seqlens[1])) {
+        return;
+    }
+    kv += static_cast<size_t>(tok) * stride;
+    const uint32_t pos = static_cast<uint32_t>(position[tok]);
+    if (pos >= max_ctx) {
+        return;
+    }
+    const bool is_v = g >= groups;
+    const uint32_t grp = is_v ? g - groups : g;
+    const uint16_t* src = kv + (is_v ? hd : 0u) + grp * 128u;
+    uint8_t* row = (is_v ? vcache : kcache) + static_cast<size_t>(pos) * (hd + 16u);
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < 128u; ++i) {
+        amax = fmaxf(amax, fabsf(bf2f(src[i])));
+    }
+    const uint32_t bits = (__float_as_uint(amax / 448.0f) + 0x7FFFFFu) & 0x7F800000u;
+    const float scale = __uint_as_float(bits);
+    const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+    for (uint32_t i = 0; i < 128u; ++i) {
+        row[grp * 128u + i] = static_cast<uint8_t>(e4m3_code(round_e4m3(bf2f(src[i]) * inv)));
+    }
+    row[hd + grp] = static_cast<uint8_t>(bits >> 23);
+}
+
 // Multi-query attention of each real token of a chunk over its cached K/V rows
 // (see dsa_rows). No positional encoding. 16 heads of 256. One block of 256
 // threads per token: 512 rows at a time, their scores for all heads, then their
 // values under a softmax whose maximum is updated as it goes:
 //   o <- o * exp(m_old - m_new) + sum_row exp(score - m_new) * V[row]
 // so that a K or V row is read once for the 16 heads. `q` rows are `q_stride` apart.
-__global__ void nemo_dsa_chunk(const uint16_t* q, const uint16_t* kcache, const uint16_t* vcache,
-                               const int32_t* position, uint16_t* out, uint32_t max_ctx, uint32_t q_stride,
-                               const int32_t* cu_seqlens, const int32_t* sel, uint32_t topk) {
+extern "C++" {
+template <bool kBytes>
+__device__ __forceinline__ void dsa_chunk(const uint16_t* q, const void* kcache, const void* vcache,
+                                          const int32_t* position, uint16_t* out, uint32_t max_ctx, uint32_t q_stride,
+                                          const int32_t* cu_seqlens, const int32_t* sel, uint32_t topk) {
     constexpr uint32_t kHeads = 16u;
     constexpr uint32_t kDim = 256u;
     constexpr uint32_t kRows = 512u;
@@ -1243,19 +1369,24 @@ __global__ void nemo_dsa_chunk(const uint16_t* q, const uint16_t* kcache, const 
         const uint32_t first = base + part * 8u;
         float lmax[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
         if (first < n) {
-            const uint16_t* kr[8];
             float s[8][4];
+            const KvRow<kBytes> kr[8] = {
+#define NEMO_KR(r)                                                                                                     \
+    KvRow<kBytes>(kcache, rows != nullptr ? static_cast<uint32_t>(rows[first + r < n ? first + r : first])             \
+                                          : (first + r < n ? first + r : first))
+                NEMO_KR(0), NEMO_KR(1), NEMO_KR(2), NEMO_KR(3), NEMO_KR(4),
+                NEMO_KR(5), NEMO_KR(6), NEMO_KR(7)
+#undef NEMO_KR
+            };
 #pragma unroll
             for (uint32_t r = 0; r < 8u; ++r) {
-                const uint32_t i = first + r < n ? first + r : first;
-                kr[r] = kcache + static_cast<size_t>(rows != nullptr ? static_cast<uint32_t>(rows[i]) : i) * kDim;
                 s[r][0] = s[r][1] = s[r][2] = s[r][3] = 0.0f;
             }
             for (uint32_t c = 0; c < kDim; c += 4u) {
                 float4 kv[8];
 #pragma unroll
                 for (uint32_t r = 0; r < 8u; ++r) {
-                    kv[r] = bf4(*reinterpret_cast<const uint2*>(kr[r] + c));
+                    kv[r] = kr[r].get4(c);
                 }
 #pragma unroll
                 for (uint32_t h = 0; h < 4u; ++h) {
@@ -1340,7 +1471,7 @@ __global__ void nemo_dsa_chunk(const uint16_t* q, const uint16_t* kcache, const 
         for (uint32_t r = 0; r < m; ++r) {
             const uint32_t i = base + r;
             const uint32_t row = rows != nullptr ? static_cast<uint32_t>(rows[i]) : i;
-            const float4 v = bf4(*reinterpret_cast<const uint2*>(vcache + static_cast<size_t>(row) * kDim + part * 4u));
+            const float4 v = KvRow<kBytes>(vcache, row).get4(part * 4u);
             const float4 p = *reinterpret_cast<const float4*>(&prob[r][hg]);
             const float pv[4] = {p.x, p.y, p.z, p.w};
 #pragma unroll
@@ -1363,12 +1494,28 @@ __global__ void nemo_dsa_chunk(const uint16_t* q, const uint16_t* kcache, const 
         }
     }
 }
+} // extern "C++"
+
+__global__ void nemo_dsa_chunk(const uint16_t* q, const uint16_t* kcache, const uint16_t* vcache,
+                               const int32_t* position, uint16_t* out, uint32_t max_ctx, uint32_t q_stride,
+                               const int32_t* cu_seqlens, const int32_t* sel, uint32_t topk) {
+    dsa_chunk<false>(q, kcache, vcache, position, out, max_ctx, q_stride, cu_seqlens, sel, topk);
+}
+
+// The same over byte rows (see KvRow).
+__global__ void nemo_dsa_chunk8(const uint16_t* q, const uint8_t* kcache, const uint8_t* vcache,
+                                const int32_t* position, uint16_t* out, uint32_t max_ctx, uint32_t q_stride,
+                                const int32_t* cu_seqlens, const int32_t* sel, uint32_t topk) {
+    dsa_chunk<true>(q, kcache, vcache, position, out, max_ctx, q_stride, cu_seqlens, sel, topk);
+}
 
 // The same attention for the few tokens of a decode step, spread over the GPU.
 // First the scores: a thread per (row, four heads). Grid: [topk / 64, tokens]; 256 threads.
-__global__ void nemo_dsa_score1(const uint16_t* q, const uint16_t* kcache, const int32_t* position, float* score,
-                                uint32_t max_ctx, uint32_t q_stride, const int32_t* cu_seqlens, const int32_t* sel,
-                                uint32_t topk) {
+extern "C++" {
+template <bool kBytes>
+__device__ __forceinline__ void dsa_score1(const uint16_t* q, const void* kcache, const int32_t* position, float* score,
+                                           uint32_t max_ctx, uint32_t q_stride, const int32_t* cu_seqlens,
+                                           const int32_t* sel, uint32_t topk) {
     constexpr uint32_t kDim = 256u;
     __shared__ __align__(16) float qs[16][kDim];
     const uint32_t tok = blockIdx.y;
@@ -1391,12 +1538,11 @@ __global__ void nemo_dsa_score1(const uint16_t* q, const uint16_t* kcache, const
         return;
     }
     const uint32_t hg = (tid / 64u) * 4u;
-    const uint16_t* kr = kcache + static_cast<size_t>(rows != nullptr ? static_cast<uint32_t>(rows[i]) : i) * kDim;
+    const KvRow<kBytes> kr(kcache, rows != nullptr ? static_cast<uint32_t>(rows[i]) : i);
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t c = 0; c < kDim; c += 8u) {
-        const uint4 w = *reinterpret_cast<const uint4*>(kr + c);
-        const float4 ka = bf4(make_uint2(w.x, w.y));
-        const float4 kb = bf4(make_uint2(w.z, w.w));
+        const float4 ka = kr.get4(c);
+        const float4 kb = kr.get4(c + 4u);
 #pragma unroll
         for (uint32_t h = 0; h < 4u; ++h) {
             const float4 qa = *reinterpret_cast<const float4*>(&qs[hg + h][c]);
@@ -1413,6 +1559,19 @@ __global__ void nemo_dsa_score1(const uint16_t* q, const uint16_t* kcache, const
     }
     *reinterpret_cast<float4*>(score + (static_cast<size_t>(tok) * topk + i) * 16u + hg) =
         make_float4(s[0], s[1], s[2], s[3]);
+}
+} // extern "C++"
+
+__global__ void nemo_dsa_score1(const uint16_t* q, const uint16_t* kcache, const int32_t* position, float* score,
+                                uint32_t max_ctx, uint32_t q_stride, const int32_t* cu_seqlens, const int32_t* sel,
+                                uint32_t topk) {
+    dsa_score1<false>(q, kcache, position, score, max_ctx, q_stride, cu_seqlens, sel, topk);
+}
+
+__global__ void nemo_dsa_score1_8(const uint16_t* q, const uint8_t* kcache, const int32_t* position, float* score,
+                                  uint32_t max_ctx, uint32_t q_stride, const int32_t* cu_seqlens, const int32_t* sel,
+                                  uint32_t topk) {
+    dsa_score1<true>(q, kcache, position, score, max_ctx, q_stride, cu_seqlens, sel, topk);
 }
 
 // Softmax of each head's scores over the rows, in place. Grid: [4, tokens]
@@ -1468,8 +1627,11 @@ __global__ void nemo_dsa_soft1(float* score, const int32_t* position, uint32_t m
 
 // Last the weighted values: a block does 32 of the 256 value columns for the 16
 // heads, each of its 8 warps an eighth of the rows. Grid: [8, tokens]; 256 threads.
-__global__ void nemo_dsa_value1(const float* prob, const uint16_t* vcache, const int32_t* position, uint16_t* out,
-                                uint32_t max_ctx, const int32_t* cu_seqlens, const int32_t* sel, uint32_t topk) {
+extern "C++" {
+template <bool kBytes>
+__device__ __forceinline__ void dsa_value1(const float* prob, const void* vcache, const int32_t* position,
+                                           uint16_t* out, uint32_t max_ctx, const int32_t* cu_seqlens,
+                                           const int32_t* sel, uint32_t topk) {
     constexpr uint32_t kDim = 256u;
     __shared__ __align__(16) float part[8][32][16];
     const uint32_t tok = blockIdx.y;
@@ -1489,7 +1651,7 @@ __global__ void nemo_dsa_value1(const float* prob, const uint16_t* vcache, const
     float o[4][4] = {};
     for (uint32_t i = lo; i < hi; ++i) {
         const uint32_t row = rows != nullptr ? static_cast<uint32_t>(rows[i]) : i;
-        const float4 v = bf4(*reinterpret_cast<const uint2*>(vcache + static_cast<size_t>(row) * kDim + col));
+        const float4 v = KvRow<kBytes>(vcache, row).get4(col);
         const float4 w = p[i * 4u];
         const float pv[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
@@ -1519,6 +1681,17 @@ __global__ void nemo_dsa_value1(const float* prob, const uint16_t* vcache, const
         out[((l / 8u) * 4u + e / 4u) * kDim + blockIdx.x * 32u + (l % 8u) * 4u + e % 4u] = f2bf(a);
     }
 }
+} // extern "C++"
+
+__global__ void nemo_dsa_value1(const float* prob, const uint16_t* vcache, const int32_t* position, uint16_t* out,
+                                uint32_t max_ctx, const int32_t* cu_seqlens, const int32_t* sel, uint32_t topk) {
+    dsa_value1<false>(prob, vcache, position, out, max_ctx, cu_seqlens, sel, topk);
+}
+
+__global__ void nemo_dsa_value1_8(const float* prob, const uint8_t* vcache, const int32_t* position, uint16_t* out,
+                                  uint32_t max_ctx, const int32_t* cu_seqlens, const int32_t* sel, uint32_t topk) {
+    dsa_value1<true>(prob, vcache, position, out, max_ctx, cu_seqlens, sel, topk);
+}
 
 // out = bf16((x - mean) * rsqrt(var + eps) * weight + bias) per token, with
 // `wb` = [weight | bias]. One block per token; blockDim.x a power of two.
@@ -1545,7 +1718,7 @@ __global__ void nemo_layernorm(const uint16_t* x, const uint16_t* wb, uint16_t* 
 // Sparse-attention index key of each real token: LayerNorm over the hd key
 // values, rounded to BF16, then stored as the reference's FP8 index row (one
 // power-of-two scale for the row). One block of hd (128) threads per token.
-__global__ void nemo_idx_append(const uint16_t* kw, const uint16_t* norm_wb, uint16_t* icache, const int32_t* position,
+__global__ void nemo_idx_append(const uint16_t* kw, const uint16_t* norm_wb, uint8_t* icache, const int32_t* position,
                                 uint32_t hd, uint32_t max_ctx, uint32_t stride, float eps, const int32_t* cu_seqlens) {
     __shared__ float smem[128];
     const uint32_t tok = blockIdx.x;
@@ -1563,7 +1736,11 @@ __global__ void nemo_idx_append(const uint16_t* kw, const uint16_t* norm_wb, uin
     const float normed = round_bf(fmaf((k - mean) * rsqrtf(var + eps), bf2f(norm_wb[d]), bf2f(norm_wb[hd + d])));
     const float scale = fp8_row_scale(block_max(fabsf(normed), smem));
     const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
-    icache[static_cast<size_t>(pos) * hd + d] = f2bf(round_e4m3(normed * inv) * scale);
+    uint8_t* row = icache + static_cast<size_t>(pos) * (hd + 16u);
+    row[d] = static_cast<uint8_t>(e4m3_code(round_e4m3(normed * inv)));
+    if (d == 0u) {
+        row[hd] = static_cast<uint8_t>(__float_as_uint(scale) >> 23);
+    }
 }
 
 // Indexer scores of each real token against every cached key up to its own
@@ -1573,7 +1750,7 @@ __global__ void nemo_idx_append(const uint16_t* kw, const uint16_t* norm_wb, uin
 // threads, one cached row each. `q` rows are heads * hd wide; the head weights
 // are the last `heads` values of each `kw` row. A call does gridDim.y tokens of
 // the chunk from `first_tok` on, and `score` has a row for each of those.
-__global__ void nemo_idx_score(const uint16_t* q, const uint16_t* kw, const uint16_t* icache, const int32_t* position,
+__global__ void nemo_idx_score(const uint16_t* q, const uint16_t* kw, const uint8_t* icache, const int32_t* position,
                                float* score, uint32_t heads, uint32_t hd, uint32_t topk, uint32_t max_ctx,
                                uint32_t kw_stride, const int32_t* cu_seqlens, uint32_t first_tok) {
     __shared__ float qs[1024];
@@ -1614,15 +1791,18 @@ __global__ void nemo_idx_score(const uint16_t* q, const uint16_t* kw, const uint
     }
     // Eight key values at a time against every head; each head's sum runs in
     // dimension order, as the reference's does.
-    const uint16_t* kr = icache + static_cast<size_t>(row) * hd;
+    // A key value is bf16(code * scale), as the reference's BF16 view of its FP8 row.
+    const uint8_t* kr = icache + static_cast<size_t>(row) * (hd + 16u);
+    const uint32_t ke = kr[hd];
+    const float ks = __uint_as_float(ke << 23);
     float dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t d = 0; d < hd; d += 8u) {
-        const uint64_t lo = *reinterpret_cast<const uint64_t*>(kr + d);
-        const uint64_t hi = *reinterpret_cast<const uint64_t*>(kr + d + 4u);
+        const uint2 codes = *reinterpret_cast<const uint2*>(kr + d);
         float kv[8];
         for (uint32_t j = 0; j < 4u; ++j) {
-            kv[j] = bf2f(static_cast<uint16_t>(lo >> (16u * j)));
-            kv[4u + j] = bf2f(static_cast<uint16_t>(hi >> (16u * j)));
+            const float2 v = e4m3x2((j < 2u ? codes.x : codes.y) >> (16u * (j % 2u)));
+            kv[2u * j] = ke < 10u ? round_bf(v.x * ks) : v.x * ks;
+            kv[2u * j + 1u] = ke < 10u ? round_bf(v.y * ks) : v.y * ks;
         }
         for (uint32_t h = 0; h < heads; ++h) {
             const float* qh = qs + h * hd + d;
@@ -1638,6 +1818,182 @@ __global__ void nemo_idx_score(const uint16_t* q, const uint16_t* kw, const uint
         total = fmaf(wh[h], fmaxf(dot[h], 0.0f), total);
     }
     score[static_cast<size_t>(blockIdx.y) * max_ctx + row] = total;
+}
+
+// One m16n8k16 tensor-core product with FP16 inputs and F32 sums.
+__device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Two E4M3 codes (low byte first) as an FP16 pair; exact.
+__device__ __forceinline__ uint32_t e4m3x2_h2(uint32_t two) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(two & 0xFFFFu)));
+    return h2;
+#else
+    const float2 v = e4m3x2(two);
+    unsigned short lo, hi;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lo) : "f"(v.x));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hi) : "f"(v.y));
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+#endif
+}
+
+// nemo_idx_score for the tokens of a prompt chunk, on the tensor cores: each
+// head's sum of q[h] . key over the FP8 codes (exact in FP16, as their products
+// are) in F32, in the tensor cores' order, then scaled by the two powers of two,
+// so the last bits may differ from nemo_idx_score's. 4 heads of 128 only.
+// A block: 16 tokens x 128 cached rows; warp w takes tokens 4w..4w+3, its 16
+// (token, head) rows one MMA tile. Grid: [ceil(max_ctx / 128), ceil(tokens of
+// the pass / 16)]; 128 threads. Same arguments as nemo_idx_score.
+constexpr uint32_t kIdxRowBytes = 128u + 16u; // a cached index row: 128 codes, the exponent byte, padding
+
+__global__ void nemo_idx_score_tc(const uint16_t* q, const uint16_t* kw, const uint8_t* icache, const int32_t* position,
+                                  float* score, uint32_t heads, uint32_t hd, uint32_t topk, uint32_t max_ctx,
+                                  uint32_t kw_stride, const int32_t* cu_seqlens, uint32_t first_tok) {
+    __shared__ __align__(16) uint8_t qc[64][kIdxRowBytes]; // row: token * 4 + head
+    __shared__ __align__(16) uint8_t kc[128][kIdxRowBytes];
+    __shared__ float qsc[16][4];
+    __shared__ float whs[16][4];
+    __shared__ float ksc[128];
+    __shared__ uint32_t ntok[16]; // rows each token ranks, 0 if none
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid % 32u;
+    const uint32_t warp = tid / 32u;
+    const uint32_t real = static_cast<uint32_t>(cu_seqlens[1]);
+    const uint32_t tok0 = first_tok + blockIdx.y * 16u;
+    const uint32_t key0 = blockIdx.x * 128u;
+    if (heads != 4u || hd != 128u) {
+        return;
+    }
+    if (tid < 16u) {
+        uint32_t n = 0u;
+        if (tok0 + tid < real) {
+            n = static_cast<uint32_t>(position[tok0 + tid]) + 1u;
+            n = n > max_ctx ? max_ctx : n;
+            n = n > topk ? n : 0u;
+        }
+        ntok[tid] = n;
+    }
+    __syncthreads();
+    uint32_t nmax = 0u;
+    for (uint32_t i = 0; i < 16u; ++i) {
+        nmax = ntok[i] > nmax ? ntok[i] : nmax;
+    }
+    if (key0 >= nmax) {
+        return;
+    }
+    // q of the warp's tokens, quantised per head as nemo_idx_score does, as codes.
+    for (uint32_t r = 0; r < 16u; ++r) {
+        const uint32_t tl = warp * 4u + r / 4u;
+        const uint32_t h = r % 4u;
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (ntok[tl] != 0u) {
+            const uint2 w =
+                *reinterpret_cast<const uint2*>(q + static_cast<size_t>(tok0 + tl) * 512u + h * 128u + lane * 4u);
+            const float4 f = bf4(w);
+            v[0] = f.x;
+            v[1] = f.y;
+            v[2] = f.z;
+            v[3] = f.w;
+        }
+        float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        for (int s = 16; s > 0; s >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, s));
+        }
+        const float scale = fp8_row_scale(amax);
+        const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+        uint32_t packed = 0u;
+        for (uint32_t j = 0; j < 4u; ++j) {
+            packed |= e4m3_code(round_e4m3(v[j] * inv)) << (8u * j);
+        }
+        *reinterpret_cast<uint32_t*>(&qc[tl * 4u + h][lane * 4u]) = packed;
+        if (lane == 0u) {
+            qsc[tl][h] = scale;
+            whs[tl][h] =
+                ntok[tl] != 0u ? bf2f(kw[static_cast<size_t>(tok0 + tl) * kw_stride + hd + h]) * rsqrtf(512.0f) : 0.0f;
+        }
+    }
+    // The 128 cached rows: one contiguous run of the cache.
+    const uint8_t* src = icache + static_cast<size_t>(key0) * kIdxRowBytes;
+    uint8_t* dst = &kc[0][0];
+    for (uint32_t i = tid; i < 128u * kIdxRowBytes / 16u; i += 128u) {
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (key0 + (i * 16u) / kIdxRowBytes < max_ctx) {
+            v = *reinterpret_cast<const uint4*>(src + i * 16u);
+        }
+        *reinterpret_cast<uint4*>(dst + i * 16u) = v;
+    }
+    __syncthreads();
+    ksc[tid] = __uint_as_float(static_cast<uint32_t>(kc[tid][128]) << 23);
+    const uint32_t g = lane / 4u;
+    const uint32_t q2 = (lane % 4u) * 2u;
+    uint32_t a[8][4];
+#pragma unroll
+    for (uint32_t k = 0; k < 8u; ++k) {
+        const uint32_t c = k * 16u + q2;
+        a[k][0] = e4m3x2_h2(*reinterpret_cast<const uint16_t*>(&qc[warp * 16u + g][c]));
+        a[k][1] = e4m3x2_h2(*reinterpret_cast<const uint16_t*>(&qc[warp * 16u + g + 8u][c]));
+        a[k][2] = e4m3x2_h2(*reinterpret_cast<const uint16_t*>(&qc[warp * 16u + g][c + 8u]));
+        a[k][3] = e4m3x2_h2(*reinterpret_cast<const uint16_t*>(&qc[warp * 16u + g + 8u][c + 8u]));
+    }
+    __syncthreads();
+    const uint32_t myh = g % 4u;
+    const uint32_t tb = g / 4u;
+    for (uint32_t half = 0; half < 2u; ++half) {
+        const uint32_t kb = half * 64u;
+        if (key0 + kb >= nmax) {
+            break;
+        }
+        float acc[8][4];
+#pragma unroll
+        for (uint32_t p = 0; p < 8u; ++p) {
+            acc[p][0] = acc[p][1] = acc[p][2] = acc[p][3] = 0.0f;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const uint32_t c = k * 16u + q2;
+#pragma unroll
+            for (uint32_t p = 0; p < 8u; ++p) {
+                const uint32_t b[2] = {e4m3x2_h2(*reinterpret_cast<const uint16_t*>(&kc[kb + p * 8u + g][c])),
+                                       e4m3x2_h2(*reinterpret_cast<const uint16_t*>(&kc[kb + p * 8u + g][c + 8u]))};
+                mma_f16(acc[p], a[k], b);
+            }
+        }
+        // acc[p][r]: head myh of token 4w + tb (+2 for r >= 2), row kb + 8p + q2 (+1 for odd r).
+        // The four heads of a (token, row) are in the lanes that differ in bits 2 and 3;
+        // the lane of head r adds them up for value r, in head order.
+#pragma unroll
+        for (uint32_t p = 0; p < 8u; ++p) {
+            float mine[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (uint32_t r = 0; r < 4u; ++r) {
+                const uint32_t tl = warp * 4u + (r >= 2u ? 2u : 0u) + tb;
+                const float v = fmaxf(acc[p][r], 0.0f) * qsc[tl][myh] * ksc[kb + p * 8u + q2 + (r & 1u)];
+#pragma unroll
+                for (uint32_t hh = 0; hh < 4u; ++hh) {
+                    const float x = __shfl_sync(0xFFFFFFFFu, v, (lane & 19u) | (hh << 2));
+                    if (r == myh) {
+                        mine[hh] = x;
+                    }
+                }
+            }
+            const uint32_t tl = warp * 4u + (myh >= 2u ? 2u : 0u) + tb;
+            const uint32_t row = key0 + kb + p * 8u + q2 + (myh & 1u);
+            float total = 0.0f;
+#pragma unroll
+            for (uint32_t hh = 0; hh < 4u; ++hh) {
+                total = fmaf(whs[tl][hh], mine[hh], total);
+            }
+            if (row < ntok[tl]) {
+                score[(static_cast<size_t>(blockIdx.y) * 16u + tl) * max_ctx + row] = total;
+            }
+        }
+    }
 }
 
 // The `topk` best-scoring cached rows of each real token, written in position
@@ -2331,8 +2687,8 @@ __global__ void nemo_exp_group(const int32_t* pair_slot, int32_t* order, int32_t
 __global__ void nemo_exp_w1(const uint8_t* pool, const int32_t* order, const int32_t* batch, const uint16_t* x,
                             uint16_t* hid, uint32_t latent, uint32_t hidden, uint32_t top_k, uint32_t mode,
                             uint32_t rec_bytes) {
-    __shared__ __align__(16) float ws[kTileCols][kTileRows];
-    __shared__ __align__(16) float xs[kTileCols][kTilePairs];
+    __shared__ __align__(16) uint16_t ws[kTileRows][kTileStride];
+    __shared__ __align__(16) uint16_t xs[kTilePairs][kTileStride];
     if (blockIdx.y >= static_cast<uint32_t>(batch[0])) {
         return;
     }
@@ -2340,38 +2696,38 @@ __global__ void nemo_exp_w1(const uint8_t* pool, const int32_t* order, const int
     const int32_t* pairs = order + b[1];
     const uint32_t n = static_cast<uint32_t>(b[2]);
     const uint8_t* rec = pool + static_cast<size_t>(b[0]) * rec_bytes;
-    float acc[8][8];
+    float acc[2][8][4];
     exp_tile<true, false>(rec, rec + static_cast<size_t>(hidden) * (latent / 2u), hidden, latent, x, pairs, n, top_k,
                           ws, xs, acc);
-    const uint32_t row = blockIdx.x * kTileRows + (threadIdx.x % 32u) * 8u;
-    const uint32_t first = (threadIdx.x / 32u) * 8u;
+    // A warp's 32 rows are one MXFP8 block of each pair: the 8 lanes that share
+    // lane % 4 hold them, four each.
+    const uint32_t lane = threadIdx.x % 32u;
+    const uint32_t row = blockIdx.x * kTileRows + (threadIdx.x / 32u) * 32u + lane / 4u;
 #pragma unroll
-    for (uint32_t j = 0; j < 8u; ++j) {
-        if (first + j >= n) {
-            break;
-        }
-        float m = 0.0f;
+    for (uint32_t p = 0; p < 8u; ++p) {
 #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            acc[j][i] = expert_act(acc[j][i]);
-            m = fmaxf(m, acc[j][i]);
-        }
-        if ((mode & 2u) != 0u) {
-            m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 1));
-            m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 2));
+        for (uint32_t e = 0; e < 2u; ++e) {
+            float v[4] = {expert_act(acc[0][p][e]), expert_act(acc[0][p][2u + e]), expert_act(acc[1][p][e]),
+                          expert_act(acc[1][p][2u + e])};
+            if ((mode & 2u) != 0u) {
+                float m = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])), 0.0f);
+                m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 4));
+                m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 8));
+                m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 16));
 #pragma unroll
-            for (uint32_t i = 0; i < 8u; ++i) {
-                acc[j][i] = mxfp8_value(acc[j][i], m);
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    v[i] = mxfp8_value(v[i], m);
+                }
+            }
+            const uint32_t j = p * 8u + (lane % 4u) * 2u + e;
+            if (j < n) {
+                uint16_t* out = hid + (static_cast<size_t>(b[3]) + j) * hidden + row;
+                out[0] = f2bf(v[0]);
+                out[8] = f2bf(v[1]);
+                out[16] = f2bf(v[2]);
+                out[24] = f2bf(v[3]);
             }
         }
-        uint32_t o[4];
-#pragma unroll
-        for (uint32_t i = 0; i < 4u; ++i) {
-            o[i] =
-                static_cast<uint32_t>(f2bf(acc[j][2u * i])) | (static_cast<uint32_t>(f2bf(acc[j][2u * i + 1u])) << 16);
-        }
-        *reinterpret_cast<uint4*>(hid + (static_cast<size_t>(b[3]) + first + j) * hidden + row) =
-            make_uint4(o[0], o[1], o[2], o[3]);
     }
 }
 
@@ -2379,16 +2735,16 @@ __global__ void nemo_exp_w1(const uint8_t* pool, const int32_t* order, const int
 // (F32, unweighted). Grid: [latent / 256, batches]; 256 threads.
 __global__ void nemo_exp_w2(const uint8_t* pool, const int32_t* order, const int32_t* batch, const uint16_t* hid,
                             float* ypair, uint32_t latent, uint32_t hidden, uint32_t rec_bytes) {
-    __shared__ __align__(16) float ws[kTileCols][kTileRows];
-    __shared__ __align__(16) float xs[kTileCols][kTilePairs];
+    __shared__ __align__(16) uint16_t ws[kTileRows][kTileStride];
+    __shared__ __align__(16) uint16_t xs[kTilePairs][kTileStride];
     exp_w2_batch<false>(pool, order, batch, hid, ypair, latent, hidden, rec_bytes, ws, xs);
 }
 
 // The same from records with W2 by columns.
 __global__ void nemo_exp_w2_cols(const uint8_t* pool, const int32_t* order, const int32_t* batch, const uint16_t* hid,
                                  float* ypair, uint32_t latent, uint32_t hidden, uint32_t rec_bytes) {
-    __shared__ __align__(16) float ws[kTileCols][kTileRows];
-    __shared__ __align__(16) float xs[kTileCols][kTilePairs];
+    __shared__ __align__(16) uint16_t ws[kTileRows][kTileStride];
+    __shared__ __align__(16) uint16_t xs[kTilePairs][kTileStride];
     exp_w2_batch<true>(pool, order, batch, hid, ypair, latent, hidden, rec_bytes, ws, xs);
 }
 

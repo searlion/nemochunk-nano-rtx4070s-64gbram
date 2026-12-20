@@ -40,7 +40,7 @@ EXP_ROWS = 32  # output rows per block of the decode-step expert kernels (16 thr
 TILE_ROWS, TILE_PAIRS = 256, 64  # output rows and pairs of one expert per block of the chunk's expert kernels
 PART_PAIRS = 10240  # (token, expert) pairs of a chunk evaluated per pass: kPartPairs in nemo_core.cu
 SCRATCH_SLOTS = 512  # pool slots a prefill chunk uses for the records of one layer
-SCORE_TOKENS = 1024  # tokens of a chunk ranked by the sparse-attention indexer per pass
+SCORE_VALUES = 1 << 25  # scores (tokens of a chunk x cached tokens) the sparse-attention indexer ranks per pass
 FETCH_BLOCKS = 56  # blocks of the copy kernel for the records a small chunk asks for
 CONV_TOKENS = 64  # kConvTokens in nemo_core.cu
 PREFETCH_TOKENS = 1024  # from this chunk size on, a layer's records are all copied, ahead of the routing
@@ -307,6 +307,7 @@ def build_manifest(
     topk = int(dsa_topk if dsa_topk is not None else dsa["topk"])
     iheads, ihd, ieps = int(dsa["n_heads"]), int(dsa["head_dim"]), float(dsa["norm_eps"])
     use_index = max_context > topk
+    score_tokens = min(1024, SCORE_VALUES // max_context)
     if kd > 128 or kd % 8 or heads % 4:
         raise SystemExit("Kernel limits: GDP key dim <= 128 and a multiple of 8, attention heads a multiple of 4.")
     if head_dim != 256 or n_exp > 512 or top_k > 16 or topk > 2048 or ihd != 128 or iheads > 8:
@@ -344,6 +345,15 @@ def build_manifest(
     moe_blocks = [b for b in blocks if b["ffn"] == "moe"]
     # The MTP layer comes after the trunk's in the expert cache and in the KV buffers.
     moe_layers, dsa_layers = len(moe_blocks) + (1 if spec_k else 0), len(dsa_blocks) + (1 if spec_k else 0)
+    byte_layers, kv_row8 = (len(dsa_blocks) if fp8_kv else 0), head_dim + 16
+
+    def kv_cache(di: int) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        """K and V cache rows of attention layer `di` (the MTP layer last), and whether they are bytes."""
+        if di < byte_layers:
+            off = di * max_context * kv_row8
+            return buf("st.dsa_k8", off), buf("st.dsa_v8", off), True
+        off = (di - byte_layers) * max_context * head_dim * 2
+        return buf("st.dsa_k", off), buf("st.dsa_v", off), False
     rec_bytes = 2 * (ehid * latent // 2) + ehid * latent // 32 + latent * ehid // 32
 
     mb.set_moe(num_experts_per_layer=n_exp, top_k=top_k)
@@ -368,7 +378,7 @@ def build_manifest(
     tok_buckets = sorted({b for b in (1, rows_max, 16, 64, 256, 512, 1024, 2048, max_tokens) if b <= max_tokens})
     mb.add_var("tokens", {"max": max_tokens, "role": "total_tokens", "graph_mode": "bucket", "buckets": tok_buckets})
     mb.add_var("seqs", {"max": 1, "role": "num_seqs", "graph_mode": "update_node"})
-    ctx_buckets = sorted({b for b in (256, 512, 1024, 2048, 8192, 32768, max_context) if b <= max_context})
+    ctx_buckets = sorted({b for b in (256, 512, 1024, 2048, 8192, 32768, 131072, max_context) if b <= max_context})
     mb.add_var("max_ctx", {"max": max_context, "role": "max_context", "graph_mode": "update_node", "buckets": ctx_buckets})
 
     for name in ("nemo_core", "nemo_moe_cpu"):
@@ -412,15 +422,22 @@ def build_manifest(
         work("dsa_o", "bf16", ["tokens", dsa_q])
         work("dsa_oq", "bf16", ["tokens", dsa_q])
         work("dsa_sel", "i32", ["tokens", topk])
-        for name in ("st.dsa_k", "st.dsa_v"):
-            mb.add_buffer(name, {"arena": "vram", "dtype": "bf16", "shape": [dsa_layers, max_context, head_dim], "kind": "carry"})
+        # FP8 caches hold a byte a value plus an exponent byte per 128 (the reference's FP8
+        # cache row); the MTP layer's cache, which is not FP8, stays BF16.
+        if byte_layers:
+            for name in ("st.dsa_k8", "st.dsa_v8"):
+                mb.add_buffer(name, {"arena": "vram", "dtype": "u8", "shape": [byte_layers, max_context, kv_row8], "kind": "carry"})
+        if dsa_layers > byte_layers:
+            for name in ("st.dsa_k", "st.dsa_v"):
+                mb.add_buffer(name, {"arena": "vram", "dtype": "bf16", "shape": [dsa_layers - byte_layers, max_context, head_dim], "kind": "carry"})
         if use_index:
-            mb.add_buffer("st.dsa_i", {"arena": "vram", "dtype": "bf16", "shape": [dsa_layers, max_context, ihd], "kind": "carry"})
+            # index keys as the reference's FP8 rows: ihd codes, an exponent byte, padding
+            mb.add_buffer("st.dsa_i", {"arena": "vram", "dtype": "u8", "shape": [dsa_layers, max_context, ihd + 16], "kind": "carry"})
             work("idx_x", "bf16", ["tokens", "DIM"])
             work("idx_xq", "bf16", ["tokens", "DIM"])
             work("idx_q", "bf16", ["tokens", iheads * ihd])
             work("idx_kw", "bf16", ["tokens", ihd + iheads])
-            work("idx_score", "f32", [min(max_tokens, SCORE_TOKENS), max_context])
+            work("idx_score", "f32", [min(max_tokens, score_tokens), max_context])
         work("dsa_prob", "f32", [rows_max, topk, heads])
     if any(b["ffn"] != "none" for b in blocks):
         hid = max([dense_hidden] * any(b["ffn"] == "dense" for b in blocks) + [shared_hidden] * bool(moe_blocks))
@@ -570,6 +587,16 @@ def build_manifest(
             mb.add_op("gdp_norm", {"params": [f"inout {bf}", f"in {bf}", "u32", "u32", "f32", f"in {iv}"], "impl": {"launches": [launch("nemo_gdp_norm", per_tokens("tokens", vh, 8), 256)]}})
     if dsa_blocks:
         row_ops["dsa_append"] = ([f"in {bf}", f"inout {bf}", f"inout {bf}", f"in {iv}", "u32", "u32", "u32", "u32", f"in {iv}"], lambda n: launch("nemo_dsa_append", n, 32))
+        u8c = "buffer<u8>@vram"
+        row_ops["dsa_append8"] = ([f"in {bf}", f"inout {u8c}", f"inout {u8c}", f"in {iv}", "u32", "u32", "u32", f"in {iv}"], lambda n: launch("nemo_dsa_append8", n, 32))
+        row_ops["dsa_score8"] = (
+            [f"in {bf}", f"in {u8c}", f"in {iv}", f"out {fl}", "u32", "u32", f"in {iv}", f"in {iv}", "u32"],
+            lambda n: launch("nemo_dsa_score1_8", [-(-topk // 64), n, 1], 256),
+        )
+        row_ops["dsa_value8"] = (
+            [f"in {fl}", f"in {u8c}", f"in {iv}", f"out {bf}", "u32", f"in {iv}", f"in {iv}", "u32"],
+            lambda n: launch("nemo_dsa_value1_8", [head_dim // 32, n, 1], 256),
+        )
         if heads != 16:
             raise SystemExit("The attention kernels assume 16 query heads.")
         row_ops["dsa_score"] = (
@@ -581,7 +608,7 @@ def build_manifest(
             [f"in {fl}", f"in {bf}", f"in {iv}", f"out {bf}", "u32", f"in {iv}", f"in {iv}", "u32"],
             lambda n: launch("nemo_dsa_value1", [head_dim // 32, n, 1], 256),
         )
-        if gpu_prefill:
+        if gpu_prefill and not byte_layers:  # the trunk's layers in prompt chunks; the MTP layer is never chunked
             mb.add_op(
                 "dsa_chunk",
                 {
@@ -589,22 +616,43 @@ def build_manifest(
                     "impl": {"launches": [launch("nemo_dsa_chunk", "tokens", 256)]},
                 },
             )
+        if gpu_prefill and byte_layers:
+            mb.add_op(
+                "dsa_chunk8",
+                {
+                    "params": [f"in {bf}", f"in {u8c}", f"in {u8c}", f"in {iv}", f"out {bf}", "u32", "u32", f"in {iv}", f"in {iv}", "u32"],
+                    "impl": {"launches": [launch("nemo_dsa_chunk8", "tokens", 256)]},
+                },
+            )
         if use_index:
             row_ops["layernorm"] = ([f"in {bf}", f"in {bf}", f"out {bf}", "u32", "f32"], lambda n: launch("nemo_layernorm", n, 1024))
-            row_ops["idx_append"] = ([f"in {bf}", f"in {bf}", f"inout {bf}", f"in {iv}", "u32", "u32", "u32", "f32", f"in {iv}"], lambda n: launch("nemo_idx_append", n, ihd))
+            row_ops["idx_append"] = ([f"in {bf}", f"in {bf}", f"inout {u8c}", f"in {iv}", "u32", "u32", "u32", "f32", f"in {iv}"], lambda n: launch("nemo_idx_append", n, ihd))
+            if iheads != 4 or ihd != 128:
+                raise SystemExit("nemo_idx_score_tc assumes 4 index heads of 128.")
 
-            # SCORE_TOKENS tokens of a chunk a pass: the scores take max_context values a token.
+            # score_tokens tokens of a chunk a pass: the scores take max_context values a token.
             def pass_rows(n: Any) -> Any:
-                return SCORE_TOKENS if n == "tokens" and max_tokens > SCORE_TOKENS else n  # the kernels stop at the chunk's end
+                return score_tokens if n == "tokens" and max_tokens > score_tokens else n  # the kernels stop at the chunk's end
 
-            for i in range(-(-max_tokens // SCORE_TOKENS)):
+            for i in range(-(-max_tokens // score_tokens)):
+                score_params = [f"in {bf}", f"in {bf}", f"in {u8c}", f"in {iv}", f"out {fl}", "u32", "u32", "u32", "u32", "u32", f"in {iv}", "u32"]
                 row_ops[f"idx_score_{i}"] = (
-                    [f"in {bf}", f"in {bf}", f"in {bf}", f"in {iv}", f"out {fl}", "u32", "u32", "u32", "u32", "u32", f"in {iv}", "u32"],
-                    lambda n, i=i: launch("nemo_idx_score", [-(-max_context // 256), pass_rows(n), 1], 256, min_tokens=i * SCORE_TOKENS + 1),
+                    score_params,
+                    lambda n, i=i: launch("nemo_idx_score", [-(-max_context // 256), pass_rows(n), 1], 256, min_tokens=i * score_tokens + 1),
+                )
+                # prompt chunks: the same scores on the tensor cores
+                row_ops[f"idx_score_tc_{i}"] = (
+                    score_params,
+                    lambda n, i=i: launch(
+                        "nemo_idx_score_tc",
+                        [-(-max_context // 128), {"ceil_div": [pass_rows(n), 16]} if pass_rows(n) == "tokens" else -(-pass_rows(n) // 16), 1],
+                        128,
+                        min_tokens=i * score_tokens + 1,
+                    ),
                 )
                 row_ops[f"idx_select_{i}"] = (
                     [f"in {fl}", f"in {iv}", f"out {iv}", "u32", "u32", f"in {iv}", "u32"],
-                    lambda n, i=i: launch("nemo_idx_select", pass_rows(n), 1024, min_tokens=i * SCORE_TOKENS + 1),
+                    lambda n, i=i: launch("nemo_idx_select", pass_rows(n), 1024, min_tokens=i * score_tokens + 1),
                 )
 
     expert_bufs: list[str] = []
@@ -861,15 +909,20 @@ def build_manifest(
 
     def append_kv(tag: str, a: str, di: int, kv: dict[str, Any], stride: int, fp8: bool, pos: dict[str, Any]) -> None:
         """Keys, values and index keys of the tokens whose normed input is in x_mix."""
-        kv_off = di * max_context * head_dim * 2
-        em.call(f"{tag}.kv_append", rop("dsa_append"), [kv, buf("st.dsa_k", kv_off), buf("st.dsa_v", kv_off), pos, u32(head_dim), u32(max_context), u32(1 if fp8 else 0), u32(stride), cu])
+        k_rows, v_rows, as_bytes = kv_cache(di)
+        if as_bytes != fp8:
+            raise SystemExit(f"{tag}: the cache form does not match fp8_kv")
+        if as_bytes:
+            em.call(f"{tag}.kv_append", rop("dsa_append8"), [kv, k_rows, v_rows, pos, u32(head_dim), u32(max_context), u32(stride), cu])
+        else:
+            em.call(f"{tag}.kv_append", rop("dsa_append"), [kv, k_rows, v_rows, pos, u32(head_dim), u32(max_context), u32(0), u32(stride), cu])
         if use_index:
             # The indexer ranks every cached token; its key and head weights come from the
             # unquantised input, its query (see attention) from a LayerNorm of it.
             wikw = em.dense(f"w.{tag}.ikw", [ihd + iheads, dim], [f"{a}.indexer.wk", f"{a}.indexer.weights_proj"])
             wiknorm = em.weight(f"w.{tag}.iknorm", "bf16", [2 * ihd], [f"{a}.indexer.k_norm.weight", f"{a}.indexer.k_norm.bias"])
             gemm(f"{tag}.idx_kw", buf("x_mix"), wikw, "idx_kw", ihd + iheads, dim)
-            em.call(f"{tag}.idx_append", rop("idx_append"), [buf("idx_kw"), buf(wiknorm), buf("st.dsa_i", di * max_context * ihd * 2), pos, u32(ihd), u32(max_context), u32(ihd + iheads), f32(ieps), cu])
+            em.call(f"{tag}.idx_append", rop("idx_append"), [buf("idx_kw"), buf(wiknorm), buf("st.dsa_i", di * max_context * (ihd + 16)), pos, u32(ihd), u32(max_context), u32(ihd + iheads), f32(ieps), cu])
 
     def attention(tag: str, a: str, di: int, fp8: bool, pos: dict[str, Any], split_qkv: bool) -> None:
         """x_mix -> mix_out, for attention layer `di` of the KV buffers with tensors under `a`."""
@@ -888,22 +941,22 @@ def build_manifest(
             em.call(f"{tag}.idx_norm", rop("layernorm"), [buf("x_mix"), buf(wiqnorm), buf("idx_x"), {"constant": "DIM"}, f32(ieps)])
             iq_in = quantise(f"{tag}.idx_quant", "idx_x", "idx_xq", dim)
             gemm(f"{tag}.idx_q", buf(iq_in), wiq, "idx_q", iheads * ihd, dim)
-            for part in range(-(-max_tokens // SCORE_TOKENS) if chunked else 1):
-                first = part * SCORE_TOKENS
+            for part in range(-(-max_tokens // score_tokens) if chunked else 1):
+                first = part * score_tokens
                 em.call(
                     f"{tag}.idx_score{part}",
-                    rop(f"idx_score_{part}"),
-                    [buf("idx_q"), buf("idx_kw"), buf("st.dsa_i", di * max_context * ihd * 2), pos, buf("idx_score"), u32(iheads), u32(ihd), u32(topk), u32(max_context), u32(ihd + iheads), cu, u32(first)],
+                    rop(f"idx_score_tc_{part}" if chunked else f"idx_score_{part}"),
+                    [buf("idx_q"), buf("idx_kw"), buf("st.dsa_i", di * max_context * (ihd + 16)), pos, buf("idx_score"), u32(iheads), u32(ihd), u32(topk), u32(max_context), u32(ihd + iheads), cu, u32(first)],
                 )
                 em.call(f"{tag}.idx_select{part}", rop(f"idx_select_{part}"), [buf("idx_score"), pos, buf("dsa_sel"), u32(topk), u32(max_context), cu, u32(first)])
-        kv_off = di * max_context * head_dim * 2
-        k_rows, v_rows = buf("st.dsa_k", kv_off), buf("st.dsa_v", kv_off)
+        k_rows, v_rows, as_bytes = kv_cache(di)
+        b8 = "8" if as_bytes else ""
         if chunked:
-            em.call(f"{tag}.attend", "dsa_chunk", [buf("dsa_qkv"), k_rows, v_rows, pos, buf("dsa_o"), u32(max_context), u32(kvw), cu, buf("dsa_sel"), u32(topk)])
+            em.call(f"{tag}.attend", f"dsa_chunk{b8}", [buf("dsa_qkv"), k_rows, v_rows, pos, buf("dsa_o"), u32(max_context), u32(kvw), cu, buf("dsa_sel"), u32(topk)])
         else:
-            em.call(f"{tag}.score", rop("dsa_score"), [buf("dsa_qkv"), k_rows, pos, buf("dsa_prob"), u32(max_context), u32(kvw), cu, buf("dsa_sel"), u32(topk)])
+            em.call(f"{tag}.score", rop(f"dsa_score{b8}"), [buf("dsa_qkv"), k_rows, pos, buf("dsa_prob"), u32(max_context), u32(kvw), cu, buf("dsa_sel"), u32(topk)])
             em.call(f"{tag}.softmax", rop("dsa_soft"), [buf("dsa_prob"), pos, u32(max_context), cu, u32(topk)])
-            em.call(f"{tag}.value", rop("dsa_value"), [buf("dsa_prob"), v_rows, pos, buf("dsa_o"), u32(max_context), cu, buf("dsa_sel"), u32(topk)])
+            em.call(f"{tag}.value", rop(f"dsa_value{b8}"), [buf("dsa_prob"), v_rows, pos, buf("dsa_o"), u32(max_context), cu, buf("dsa_sel"), u32(topk)])
         oq = quantise(f"{tag}.quant_o", "dsa_o", "dsa_oq", dsa_q)
         gemm(f"{tag}.wo", buf(oq), wo, "mix_out", dim, dsa_q)
 

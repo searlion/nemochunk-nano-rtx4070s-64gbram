@@ -233,31 +233,47 @@ def attend(q: np.ndarray, keys: np.ndarray, vals: np.ndarray) -> np.ndarray:
     return r16((prob @ vals.astype(np.float64)).astype(F32))
 
 
-def decode_attention(d: Dev, pq: ctypes.c_void_p, pk: ctypes.c_void_p, pv: ctypes.c_void_p, pos: int, max_ctx: int, stride: int, sel: np.ndarray | None, topk: int) -> np.ndarray:
-    """One token through the three decode-step attention kernels."""
+def decode_attention(d: Dev, pq: ctypes.c_void_p, pk: ctypes.c_void_p, pv: ctypes.c_void_p, pos: int, max_ctx: int, stride: int, sel: np.ndarray | None, topk: int, suffix: str = "") -> np.ndarray:
+    """One token through the three decode-step attention kernels (`suffix` "_8": over byte rows)."""
     ppos, pcu = d.put(np.array([pos], np.int32), np.int32), cu(d, 1)
     psel = d.put(sel if sel is not None else np.zeros(topk, np.int32), np.int32)
     pprob, pout = d.zeros(topk * 16 * 4), d.zeros(4096 * 2)
-    d.run("nemo_dsa_score1", -(-topk // 64), 256, [pq, pk, ppos, pprob, u32(max_ctx), u32(stride), pcu, psel, u32(topk)])
+    d.run("nemo_dsa_score1" + suffix, -(-topk // 64), 256, [pq, pk, ppos, pprob, u32(max_ctx), u32(stride), pcu, psel, u32(topk)])
     d.run("nemo_dsa_soft1", 4, 512, [pprob, ppos, u32(max_ctx), pcu, u32(topk)])
-    d.run("nemo_dsa_value1", 8, 256, [pprob, pv, ppos, pout, u32(max_ctx), pcu, psel, u32(topk)])
+    d.run("nemo_dsa_value1" + suffix, 8, 256, [pprob, pv, ppos, pout, u32(max_ctx), pcu, psel, u32(topk)])
     out = d.get(pout, 4096, BF16).reshape(16, 256)
     d.release(5)
     return out
 
 
+def unbyte_rows(raw: np.ndarray, hd: int) -> np.ndarray:
+    """Values of byte cache rows: E4M3 codes times 2^(exponent byte - 127) per 128."""
+    rows = raw.reshape(-1, hd + 16)
+    mag = np.where((rows[:, :hd] >> 3) & 15 != 0, (8 + (rows[:, :hd] & 7)) * 2.0 ** (((rows[:, :hd] >> 3) & 15).astype(np.int32) - 10), (rows[:, :hd] & 7) * 2.0**-9)
+    val = np.where(rows[:, :hd] & 128 != 0, -mag, mag)
+    scale = 2.0 ** (rows[:, hd : hd + hd // 128].astype(np.int32) - 127)
+    scale[rows[:, hd : hd + hd // 128] == 0] = 0.0
+    return (val * np.repeat(scale, 128, axis=1)).astype(F32)
+
+
 def test_dsa(d: Dev, rng: np.random.Generator) -> None:
-    """KV append and attention over chunks; every token sees the rows up to its own."""
+    """KV append and attention over chunks; every token sees the rows up to its own.
+    The byte-row kernels must give the BF16 FP8 path's bits exactly."""
     heads, hd, max_ctx, total, chunk = 16, 256, 1024, 900, 150
     stride = heads * hd + 2 * hd
     for fp8 in (1, 0):
         pk, pv = d.zeros(max_ctx * hd * 2), d.zeros(max_ctx * hd * 2)
+        pk8, pv8 = d.zeros(max_ctx * (hd + 16)), d.zeros(max_ctx * (hd + 16))
         psel = d.zeros(chunk * 2048 * 4)
         keys = np.zeros((total, hd), F32)
         vals = np.zeros((total, hd), F32)
         for start in range(0, total, chunk):
             qkv = bf(rng, chunk, stride, scale=3.0)
             real = chunk if start else chunk - 3
+            if start == 300:  # zero rows, and rows whose scale is below the normal range
+                qkv[5, heads * hd :] = 0.0
+                qkv[6, heads * hd : heads * hd + hd] = r16((qkv[6, heads * hd : heads * hd + hd] * 2.0**-125).astype(F32))
+                qkv[7, heads * hd + hd :] = r16((-qkv[7, heads * hd + hd :] * 2.0**-118).astype(F32))
             for t in range(chunk):
                 keys[start + t] = kv_quant(qkv[t, heads * hd : heads * hd + hd]) if fp8 else qkv[t, heads * hd : heads * hd + hd]
                 vals[start + t] = kv_quant(qkv[t, heads * hd + hd :]) if fp8 else qkv[t, heads * hd + hd :]
@@ -266,6 +282,17 @@ def test_dsa(d: Dev, rng: np.random.Generator) -> None:
             d.run("nemo_dsa_append", chunk, 32, [ctypes.c_void_p(pqkv.value + heads * hd * 2), pk, pv, ppos, u32(hd), u32(max_ctx), u32(fp8), u32(stride), pcu])
             d.run("nemo_dsa_chunk", chunk, 256, [pqkv, pk, pv, ppos, pout, u32(max_ctx), u32(stride), pcu, psel, u32(2048)])
             got = d.get(pout, chunk * heads * hd, BF16).reshape(chunk, heads, hd)
+            if fp8:
+                pout8 = d.zeros(chunk * heads * hd * 2)
+                d.run("nemo_dsa_append8", chunk, 32, [ctypes.c_void_p(pqkv.value + heads * hd * 2), pk8, pv8, ppos, u32(hd), u32(max_ctx), u32(stride), pcu])
+                d.run("nemo_dsa_chunk8", chunk, 256, [pqkv, pk8, pv8, ppos, pout8, u32(max_ctx), u32(stride), pcu, psel, u32(2048)])
+                same = d.get(pout8, chunk * heads * hd, np.uint16).tobytes() == d.get(pout, chunk * heads * hd, np.uint16).tobytes()
+                assert same, f"dsa_chunk8 differs from dsa_chunk at chunk {start}"
+                for t in (0, real // 2, real - 1):
+                    a = decode_attention(d, ctypes.c_void_p(pqkv.value + t * stride * 2), pk, pv, start + t, max_ctx, stride, None, 2048)
+                    b = decode_attention(d, ctypes.c_void_p(pqkv.value + t * stride * 2), pk8, pv8, start + t, max_ctx, stride, None, 2048, "_8")
+                    assert a.view(np.uint32).tobytes() == b.view(np.uint32).tobytes(), f"dsa_score1_8/value1_8 differ at {start + t}"
+                d.release(1)
             if start in (0, 450, 750):
                 for t in (0, 1, real - 1):
                     n = start + t + 1
@@ -279,6 +306,13 @@ def test_dsa(d: Dev, rng: np.random.Generator) -> None:
                 keys[real:chunk], vals[real:chunk] = 0.0, 0.0
             d.release(4)
         close_bf16(f"dsa_append(fp8_kv={fp8}) keys", d.get(pk, total * hd, BF16), keys, min_exact=1.0, max_steps=0.0)
+        if fp8:
+            for name, p16, p8 in (("keys", pk, pk8), ("values", pv, pv8)):
+                raw = d.get(p8, total * (hd + 16), np.uint8)
+                want = d.get(p16, total * hd, np.uint16).reshape(total, hd)
+                got16 = (unbyte_rows(raw, hd).view(np.uint32) >> 16).astype(np.uint16)
+                assert np.array_equal(got16, want), f"dsa_append8 {name}: {int((got16 != want).sum())} values differ"
+            print("  dsa byte rows: append, chunk, score1/value1 bit-identical to the BF16 rows")
 
 
 def layernorm(x: np.ndarray, weight: np.ndarray, bias: np.ndarray, eps: float) -> np.ndarray:
@@ -300,7 +334,7 @@ def test_index(d: Dev, rng: np.random.Generator) -> None:
 
     stride, chunk, total = hd + heads, 40, 120
     norm_wb = bf(rng, 2 * hd)
-    pic = d.zeros(max_ctx * hd * 2)
+    pic = d.zeros(max_ctx * (hd + 16))  # byte rows: codes, exponent, padding
     pk, pv = d.put(bf(rng, max_ctx, qhd, scale=2.0), BF16), d.put(bf(rng, max_ctx, qhd, scale=2.0), BF16)
     kcache = d.get(pk, max_ctx * qhd, BF16).reshape(max_ctx, qhd)
     vcache = d.get(pv, max_ctx * qhd, BF16).reshape(max_ctx, qhd)
@@ -325,6 +359,13 @@ def test_index(d: Dev, rng: np.random.Generator) -> None:
             d.run("nemo_idx_select", half, 1024, [pscore2, ppos, psel2, u32(topk), u32(max_ctx), pcu, u32(first)])
         assert d.get(psel2, chunk * topk, np.int32).tolist() == d.get(psel, chunk * topk, np.int32).tolist(), "selection differs by pass size"
         d.release(2)
+        # Prompt chunks: the scores on the tensor cores (16 tokens a block), and the selection from them.
+        pscore3, psel3 = d.zeros(chunk * max_ctx * 4), d.zeros(chunk * topk * 4)
+        d.drv.launch(MOD, "nemo_idx_score_tc", (-(-max_ctx // 128), -(-chunk // 16), 1), (128, 1, 1), [pq, pkw, pic, ppos, pscore3, u32(heads), u32(hd), u32(topk), u32(max_ctx), u32(stride), pcu, u32(0)])
+        d.run("nemo_idx_select", chunk, 1024, [pscore3, ppos, psel3, u32(topk), u32(max_ctx), pcu, u32(0)])
+        tc_score = d.get(pscore3, chunk * max_ctx, F32).reshape(chunk, max_ctx)
+        tc_sel = d.get(psel3, chunk * topk, np.int32).reshape(chunk, topk)
+        d.release(2)
         qq = bf(rng, chunk, qheads * qhd)
         pattn = d.zeros(chunk * qheads * qhd * 2)
         pqq = d.put(qq, BF16)
@@ -332,7 +373,7 @@ def test_index(d: Dev, rng: np.random.Generator) -> None:
         got_score = d.get(pscore, chunk * max_ctx, F32).reshape(chunk, max_ctx)
         got_sel = d.get(psel, chunk * topk, np.int32).reshape(chunk, topk)
         got_attn = d.get(pattn, chunk * qheads * qhd, BF16).reshape(chunk, qheads, qhd)
-        worst, checked = 0.0, 0
+        worst, worst_tc, checked = 0.0, 0.0, 0
         for t in range(chunk):
             n = start + t + 1
             if n <= topk:
@@ -341,6 +382,9 @@ def test_index(d: Dev, rng: np.random.Generator) -> None:
             w = kw[t, hd:].astype(np.float64) * (heads * hd) ** -0.5
             want = (w[:, None] * np.maximum(qd @ index[:n].astype(np.float64).T, 0.0)).sum(0)
             worst = max(worst, float(np.abs(got_score[t, :n] - want).max() / (np.abs(want).max() + 1e-30)))
+            worst_tc = max(worst_tc, float(np.abs(tc_score[t, :n] - want).max() / (np.abs(want).max() + 1e-30)))
+            best_tc = np.sort(np.lexsort((np.arange(n), -tc_score[t, :n]))[:topk])
+            assert tc_sel[t].tolist() == best_tc.tolist(), (start, t, "tensor-core selection")
             # Selection is checked against the kernel's own scores: exact, ties to the earliest rows.
             best = np.sort(np.lexsort((np.arange(n), -got_score[t, :n]))[:topk])
             assert got_sel[t].tolist() == best.tolist(), (start, t, got_sel[t].tolist(), best.tolist())
@@ -352,11 +396,11 @@ def test_index(d: Dev, rng: np.random.Generator) -> None:
                 close_bf16(f"dsa_score/soft/value over selection (pos={n - 1})", one, want_attn, min_exact=0.9, max_steps=4.0)
         if start == 40:
             assert got_sel[5].tolist() == list(range(topk)), got_sel[5].tolist()
-        ok = worst <= 2e-5
-        print(f"  idx_score/idx_select chunk at {start}: {checked} tokens, score max rel err {worst:.2e}, selections exact {'PASS' if ok else 'FAIL'}")
+        ok = worst <= 2e-5 and worst_tc <= 2e-5
+        print(f"  idx_score/idx_select chunk at {start}: {checked} tokens, score max rel err {worst:.2e} (tensor cores {worst_tc:.2e}), selections exact {'PASS' if ok else 'FAIL'}")
         assert ok
         d.release(8)
-    close_bf16("idx_append keys", d.get(pic, total * hd, BF16), index, min_exact=0.99, max_steps=1.0)
+    close_bf16("idx_append keys", unbyte_rows(d.get(pic, total * (hd + 16), np.uint8), hd), index, min_exact=0.99, max_steps=1.0)
 
 
 def cache_model(state: dict, layer: int, ids: np.ndarray, slots: np.ndarray, n_exp: int, num_slots: int, promote_max: int, decay: float, margin: float) -> list[tuple[int, int]]:
@@ -849,7 +893,8 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
         a, b = (d.get(p, tok * k * latent, F32).reshape(-1, latent)[done] for p in (pyp, pyp2))
         assert a.tobytes() == b.tobytes(), "exp_w2_cols differs from exp_w2"
         print(f"  exp_w2_cols quant={quant}: the bits of exp_w2: PASS")
-        close_f32(f"exp_group/exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-6)
+        # Tensor-core sums (exact products, F32 sums in the hardware's order) over 4,096 columns.
+        close_f32(f"exp_group/exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=5e-6)
         assert not got[tok - 1].any(), "the padding token produced output"
 
 

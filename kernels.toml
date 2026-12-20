@@ -93,10 +93,14 @@ entries = [
     "nemo_gdp_scan",
     "nemo_gdp_norm",
     "nemo_dsa_append",
+    "nemo_dsa_append8",
     "nemo_dsa_chunk",
+    "nemo_dsa_chunk8",
     "nemo_dsa_score1",
+    "nemo_dsa_score1_8",
     "nemo_dsa_soft1",
     "nemo_dsa_value1",
+    "nemo_dsa_value1_8",
     "nemo_moe_route_dec",
     "nemo_moe_cache",
     "nemo_exp_promote",
@@ -108,6 +112,7 @@ entries = [
     "nemo_layernorm",
     "nemo_idx_append",
     "nemo_idx_score",
+    "nemo_idx_score_tc",
     "nemo_idx_select",
     "nemo_lex_lut",
     "nemo_moe_route",
@@ -134,4 +139,4 @@ entries = [
     "nemo_spec_accept",
     "nemo_spec_rollback",
 ]
-sha256 = { sm_89 = "89e415f920029612d66b3384796a23ea3ed4d0dff6a141247920800c6abad9a0" }
+sha256 = { sm_89 = "bb61b0351632cb9441888c4d0d84ceeb24eeb04a56cd9036e7ed80fa6aba7b06" }
