@@ -320,33 +320,152 @@ def test_index(d: Dev, rng: np.random.Generator) -> None:
     close_bf16("idx_append keys", d.get(pic, total * hd, BF16), index, min_exact=0.99, max_steps=1.0)
 
 
+def cache_model(state: dict, layer: int, ids: np.ndarray, slots: np.ndarray, n_exp: int, num_slots: int, promote_max: int, decay: float, margin: float) -> list[tuple[int, int]]:
+    """NumPy model of nemo_moe_cache for one layer and step; returns the (expert, slot) promotions."""
+    freq, owner, cmap = state["freq"], state["owner"], state["map"]
+    chosen = ids[ids >= 0]
+    cnt = np.bincount(chosen, minlength=n_exp)
+    freq[layer] = (freq[layer].astype(np.float64) * float(F32(decay)) + cnt).astype(F32)  # one fused multiply-add
+    missed = sorted({int(e) for e, s in zip(ids.ravel(), slots.ravel()) if e >= 0 and s < 0}, key=lambda e: (-float(freq[layer, e]), e))
+    busy = {int(s) for s in slots.ravel() if s >= 0}
+    score = [(-1.0 if owner[s] == 0 else float(freq.ravel()[owner[s] - 1]), s) for s in range(num_slots) if s not in busy]
+    out = []
+    for e, (v, slot) in zip(missed[:promote_max], sorted(score)[:promote_max]):
+        if owner[slot] != 0 and not (freq[layer, e] > F32(v) + F32(margin)):
+            continue
+        if owner[slot] != 0:
+            cmap.ravel()[owner[slot] - 1] = 0
+        owner[slot] = layer * n_exp + e + 1
+        cmap[layer, e] = slot + 1
+        out.append((e, slot))
+    return out
+
+
 def test_moe(d: Dev, rng: np.random.Generator) -> None:
-    n_exp, top_k, latent, scale, slot = 512, 10, 768, 3.16, 6
-    logits = (rng.standard_normal(n_exp) * 2).astype(F32)
-    logits[17] = logits[400]  # a tie: the lower index must rank first
+    n_exp, top_k, latent, scale, stride = 512, 10, 768, 3.16, 16
+    tokens, real = 3, 2  # the last token is padding
+    logits = (rng.standard_normal((tokens, n_exp)) * 2).astype(F32)
+    logits[0, 17] = logits[0, 400] = 9.0  # a tie among the chosen: the lower index ranks first
     bias = (rng.standard_normal(n_exp) * 0.05).astype(F32)
-    lat = bf(rng, latent)
-    px, pids, pw = d.zeros(latent * 4), d.zeros(64), d.zeros(64)
-    pdone, pready = d.put(np.array([1], np.uint64), np.uint64), d.put(np.array([0], np.uint64), np.uint64)
-    d.run("nemo_moe_publish", 1, 512, [d.put(logits, F32), d.put(bias, F32), d.put(lat, BF16), px, pids, pw, pdone, pready, u32(slot), u32(n_exp), u32(top_k), u32(latent), f32(scale)])
-    score = sigmoid(logits.astype(np.float64))
-    top = np.argsort(-(score.astype(F32) + bias), kind="stable")[:top_k]
-    got_ids = d.get(pids, top_k, np.int32)
-    ok = got_ids.tolist() == top.tolist()
-    print(f"  moe_publish ids: {'PASS' if ok else 'FAIL'}")
-    assert ok, (got_ids.tolist(), top.tolist())
-    close_f32("moe_publish weights", d.get(pw, top_k, F32), score[top] / score[top].sum() * scale)
-    close_f32("moe_publish latent", d.get(px, latent, F32), lat, tol=0.0)
-    ready, done = int(d.get(pready, 1, np.uint64)[0]), int(d.get(pdone, 1, np.uint64)[0])
-    ok = ready == (slot + 1) << 48 and done == 0
-    print(f"  moe_publish doorbell: {'PASS' if ok else 'FAIL'}")
-    assert ok, (hex(ready), done)
+    bias[17] = bias[400]
+    lat = bf(rng, tokens, latent)
+    want_id = np.full((tokens, stride), -1, np.int32)
+    want_w = np.zeros((tokens, stride))
+    for t in range(real):
+        score = sigmoid(logits[t].astype(np.float64))
+        top = np.argsort(-(score.astype(F32) + bias), kind="stable")[:top_k]
+        want_id[t, :top_k] = top
+        want_w[t, :top_k] = score[top] / score[top].sum() * scale
+    cmap = np.zeros(n_exp, np.int32)
+    cached = want_id[0, [0, 3, 4]].tolist() + want_id[1, [9]].tolist()
+    for i, e in enumerate(cached):
+        cmap[e] = 40 + i + 1
+    want_slot = np.where(want_id >= 0, cmap[np.maximum(want_id, 0)] - 1, -1).astype(np.int32)
+    want_mb = np.where(want_slot >= 0, -1, want_id).astype(np.int32)
+    pid, pslot, pw = d.zeros(tokens * stride * 4), d.zeros(tokens * stride * 4), d.zeros(tokens * stride * 4)
+    px, pids = d.zeros(tokens * latent * 4), d.put(np.full((tokens, stride), 77, np.int32), np.int32)
+    d.run("nemo_moe_route_dec", tokens, 512, [d.put(logits, F32), d.put(bias, F32), d.put(lat, BF16), d.put(cmap, np.int32), pid, pslot, pw, px, pids, u32(n_exp), u32(top_k), u32(latent), f32(scale), u32(stride), cu(d, real)])
+    got = [d.get(q, tokens * stride, np.int32).reshape(tokens, stride) for q in (pid, pslot, pids)]
+    ok = got[0].tolist() == want_id.tolist() and got[1].tolist() == want_slot.tolist() and got[2].tolist() == want_mb.tolist()
+    print(f"  moe_route_dec ids, cache slots, mailbox ids, padding: {'PASS' if ok else 'FAIL'}")
+    assert ok
+    close_f32("moe_route_dec weights", d.get(pw, tokens * stride, F32).reshape(tokens, stride), want_w)
+    close_f32("moe_route_dec latent", d.get(px, real * latent, F32), lat[:real], tol=0.0)
 
     y = (rng.standard_normal((3, latent)) * 40).astype(F32)
     weight = bf(rng, latent)
     pout = d.zeros(3 * latent * 2)
     d.run("nemo_rms_f32", 3, 256, [d.put(y, F32), d.put(weight, BF16), pout, u32(latent), f32(1e-5)])
     close_bf16("rms_f32", d.get(pout, 3 * latent, BF16), np.stack([rms(y[t], weight, 1e-5) for t in range(3)]))
+
+    # The output of each pair comes from the GPU if it has a slot, from the CPU otherwise.
+    ygpu = rng.standard_normal((tokens, top_k, latent)).astype(F32)
+    ycpu = rng.standard_normal((tokens, top_k, latent)).astype(F32)
+    psum = d.zeros(tokens * latent * 4)
+    d.run("nemo_exp_sum_mix", -(-tokens * latent // 256), 256, [d.put(ygpu, F32), d.put(ycpu, F32), pid, pslot, pw, psum, u32(latent), u32(top_k), u32(stride), u32(tokens)])
+    w32 = d.get(pw, tokens * stride, F32).reshape(tokens, stride)
+    want_sum = np.zeros((tokens, latent))
+    for t in range(real):
+        for j in range(top_k):
+            want_sum[t] += float(w32[t, j]) * (ygpu if want_slot[t, j] >= 0 else ycpu)[t, j]
+    got_sum = d.get(psum, tokens * latent, F32).reshape(tokens, latent)
+    close_f32("exp_sum_mix", got_sum, want_sum, tol=2e-5)
+    assert not got_sum[real:].any(), "the padding token produced output"
+
+
+def test_cache(d: Dev, rng: np.random.Generator) -> None:
+    """The cache bookkeeping over many steps against a NumPy model, the doorbell, promotion copies and release."""
+    n_exp, top_k, stride, layers, num_slots, promote_max = 512, 10, 16, 3, 40, 2
+    decay, margin = 0.5 ** (1 / 8), 1.0
+    state = {"freq": np.zeros((layers, n_exp), F32), "owner": np.zeros(num_slots, np.int32), "map": np.zeros((layers, n_exp), np.int32)}
+    pmap, pown, pfreq = d.zeros(layers * n_exp * 4), d.zeros(num_slots * 4), d.zeros(layers * n_exp * 4)
+    prank = d.zeros(n_exp * 4)
+    d.run("nemo_lex_lut", n_exp // 256, 256, [prank, u32(n_exp)])
+    rank = np.argsort(np.array(sorted(range(n_exp), key=str)))
+    preq = d.zeros(promote_max * 8)
+    pdone, pready = d.zeros(8), d.zeros(8)
+    hot = [rng.choice(n_exp, size=40, replace=False) for _ in range(layers)]
+    promoted = rings = 0
+    for step in range(120):
+        tokens = 1 + step % 2
+        for layer in range(layers):
+            ids = np.full((tokens, stride), -1, np.int32)
+            for t in range(tokens):
+                pool = hot[layer] if rng.random() < 0.8 else np.arange(n_exp)
+                ids[t, :top_k] = rng.choice(pool, size=top_k, replace=False)
+            slots = np.where(ids >= 0, state["map"][layer][np.maximum(ids, 0)] - 1, -1).astype(np.int32)
+            d.drv.copy_htod(pdone.value, np.array([7], np.uint64).tobytes())
+            d.drv.copy_htod(pready.value, np.array([0], np.uint64).tobytes())
+            d.run("nemo_moe_cache", 1, 512, [d.put(ids, np.int32), d.put(slots, np.int32), prank, pmap, pown, pfreq, preq, pdone, pready, u32(layer), u32(n_exp), u32(stride), u32(num_slots), u32(promote_max), f32(decay), f32(margin), u32(tokens)])
+            d.release(2)
+            missing = bool(((ids >= 0) & (slots < 0)).any())
+            done, ready = int(d.get(pdone, 1, np.uint64)[0]), int(d.get(pready, 1, np.uint64)[0])
+            assert (done, ready) == ((0, (layer + 1) << 48) if missing else (1, 0)), f"doorbell at step {step}: done {done}, ready {ready:#x}"
+            rings += missing
+            want = cache_model(state, layer, ids, slots, n_exp, num_slots, promote_max, decay, margin)
+            req = d.get(preq, promote_max * 2, np.int32).reshape(promote_max, 2)
+            got = [(int(r), int(s)) for r, s in req if r >= 0]
+            assert got == [(int(rank[e]), s) for e, s in want], f"promotions at step {step} layer {layer}: {got} vs {want}"
+            promoted += len(got)
+        for name, ptr, dt in (("map", pmap, np.int32), ("owner", pown, np.int32), ("freq", pfreq, F32)):
+            assert d.get(ptr, state[name].size, dt).tobytes() == state[name].tobytes(), f"cache table `{name}` differs at step {step}"
+    full = int((state["owner"] != 0).sum())
+    ok = promoted > num_slots and full == num_slots and rings > 0
+    print(f"  moe_cache: tables match the model over 120 steps ({promoted} promotions, {full}/{num_slots} slots used, {rings} worker calls) {'PASS' if ok else 'FAIL'}")
+    assert ok
+    # A step whose pairs are all cached marks the layer done without ringing the worker.
+    held = np.flatnonzero(state["map"][0])[:top_k]
+    ids = np.full((1, stride), -1, np.int32)
+    ids[0, : len(held)] = held
+    slots = np.where(ids >= 0, state["map"][0][np.maximum(ids, 0)] - 1, -1).astype(np.int32)
+    d.drv.copy_htod(pdone.value, np.array([0], np.uint64).tobytes())
+    d.drv.copy_htod(pready.value, np.array([0], np.uint64).tobytes())
+    d.run("nemo_moe_cache", 1, 512, [d.put(ids, np.int32), d.put(slots, np.int32), prank, pmap, pown, pfreq, preq, pdone, pready, u32(0), u32(n_exp), u32(stride), u32(num_slots), u32(promote_max), f32(decay), f32(margin), u32(1)])
+    cache_model(state, 0, ids, slots, n_exp, num_slots, promote_max, decay, margin)
+    ok = len(held) >= 3 and int(d.get(pdone, 1, np.uint64)[0]) == 1 and int(d.get(pready, 1, np.uint64)[0]) == 0
+    print(f"  moe_cache: all pairs cached, worker not rung {'PASS' if ok else 'FAIL'}")
+    assert ok
+
+    # Promotion copies exactly the requested records into their slots.
+    rec, n_rec = 4096 + 48, 9
+    table = rng.integers(0, 256, size=(n_rec, rec), dtype=np.uint8)
+    ppool = d.put(np.full((6, rec), 0xAA, np.uint8), np.uint8)
+    req = np.array([[7, 4], [-1, -1], [2, 0]], np.int32)
+    d.drv.launch(MOD, "nemo_exp_promote", (-(-rec // (16 * 256)), 3, 1), (256, 1, 1), [d.put(table[:5], np.uint8), d.put(table[5:], np.uint8), ppool, d.put(req, np.int32), u32(5), u32(rec)])
+    pool = d.get(ppool, 6 * rec, np.uint8).reshape(6, rec)
+    ok = (pool[4] == table[7]).all() and (pool[0] == table[2]).all() and (pool[[1, 2, 3, 5]] == 0xAA).all()
+    print(f"  exp_promote (split buffers, only requested slots): {'PASS' if ok else 'FAIL'}")
+    assert ok
+
+    # Releasing the tail forgets what was cached there and nothing else.
+    first = 25
+    d.run("nemo_cache_release", 1, 256, [pmap, pown, u32(first), u32(num_slots)])
+    for slot in range(first, num_slots):
+        state["map"].ravel()[state["owner"][slot] - 1] = 0
+        state["owner"][slot] = 0
+    ok = d.get(pmap, layers * n_exp, np.int32).tobytes() == state["map"].tobytes() and d.get(pown, num_slots, np.int32).tobytes() == state["owner"].tobytes()
+    print(f"  cache_release: {'PASS' if ok else 'FAIL'}")
+    assert ok and int((state["map"] != 0).sum()) == first
 
 
 def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
@@ -392,7 +511,7 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
     # Small expert records, same layout as the checkpoint's; records 0..4 in one buffer, the rest in another.
     from test_nemo_moe_cpu import reference  # noqa: PLC0415
 
-    latent, hidden, n_rec, k, tok = 96, 4096, 12, 5, 12
+    latent, hidden, n_rec, k, tok = 128, 4096, 12, 5, 12
     n1, s1, n2 = hidden * latent // 2, hidden * latent // 32, latent * hidden // 2
     rec = n1 + s1 + n2 + latent * hidden // 32
     table = rng.integers(0, 256, size=(n_rec, rec), dtype=np.uint8)
@@ -426,14 +545,17 @@ def test_gpu_experts(d: Dev, rng: np.random.Generator) -> None:
             assert 1 <= count <= 8 and all(slots[p // k, p % k] == slot for p in order[first : first + count]), "a batch mixes experts"
             seen += order[first : first + count].tolist()
         assert sorted(seen) == [t * k + j for t in range(tok - 1) for j in range(k)], "exp_group lost or repeated a pair"
-        d.drv.launch(MOD, "nemo_exp_w1", (hidden // 256, batches, 1), (256, 1, 1), [ppool, porder, pbatch, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(k), u32(2 if quant else 0), u32(rec)])
-        d.drv.launch(MOD, "nemo_exp_w2", (-(-latent // 256), batches, 1), (256, 1, 1), [ppool, porder, pbatch, phid, pyp, u32(latent), u32(hidden), u32(rec)])
+        d.drv.launch(MOD, "nemo_exp_w1", (hidden // 32, batches, 1), (256, 1, 1), [ppool, porder, pbatch, d.put(xin, BF16), phid, u32(latent), u32(hidden), u32(k), u32(2 if quant else 0), u32(rec)])
+        d.drv.launch(MOD, "nemo_exp_w2", (latent // 16, batches, 1), (256, 1, 1), [ppool, porder, pbatch, phid, pyp, u32(latent), u32(hidden), u32(rec)])
         d.run("nemo_exp_sum", -(-tok * latent // 256), 256, [pyp, pslots, pw, py, u32(latent), u32(k), u32(stride), u32(tok)])
         got = d.get(py, tok * latent, F32).reshape(tok, latent)
         want = np.zeros((tok, latent))
         for t in range(tok - 1):
             want[t] = sum(float(w[t, j]) * reference(table[slots[t, j]], latent, hidden, x[t], quant) for j in range(k))
-        close_f32(f"exp_group/exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-5)
+        # FP32 sums of 4096 terms whose block scales span a factor of 64: the order of
+        # the sum shows at this level. tests/unit/test_expert_parity.py checks the
+        # kernels bit for bit against the CPU kernel, which is checked on real weights.
+        close_f32(f"exp_group/exp_w1/exp_w2/exp_sum quant={quant}", got, want, tol=2e-4)
         assert not got[tok - 1].any(), "the padding token produced output"
 
 
@@ -450,7 +572,7 @@ def main() -> int:
     rng = np.random.default_rng(2026)
     with CudaDriver(args.gpu) as drv:
         drv.load_cubin(MOD, Path(cubin))
-        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_index, test_moe, test_gpu_experts):
+        for test in (test_fp8_round, test_wide, test_act_quant, test_gdp, test_dsa, test_index, test_moe, test_cache, test_gpu_experts):
             print(f"L0 {test.__name__}:")
             dev = Dev(drv)
             try:

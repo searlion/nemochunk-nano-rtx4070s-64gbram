@@ -60,13 +60,16 @@ def reference(record: np.ndarray, latent: int, hidden: int, x: np.ndarray, quant
     return fp4_matvec(w2, sc2, hq)
 
 
+ID_STRIDE = 16
+UNTOUCHED = F32(-12345.0)
+
+
 def call_kernel(
     runner: CpuAbiRunner,
     bufs: list[int],
     moe_slot: int,
     x: np.ndarray,
     ids: np.ndarray,
-    weights: np.ndarray,
     latent: int,
     hidden: int,
     num_experts: int,
@@ -74,28 +77,33 @@ def call_kernel(
     split_records: int,
     quant: bool,
 ) -> np.ndarray:
-    x = np.ascontiguousarray(x, dtype=F32)
-    ids = np.ascontiguousarray(ids, dtype=np.int32)
-    weights = np.ascontiguousarray(weights, dtype=F32)
-    y = np.zeros(latent, dtype=F32)
+    """Outputs [tokens, top_k, latent] for `x` [tokens, latent] and `ids` [tokens, top_k] (-1: skip the pair).
+
+    Rows of skipped pairs come back holding UNTOUCHED.
+    """
+    x = np.ascontiguousarray(np.atleast_2d(x), dtype=F32)
+    ids = np.atleast_2d(np.asarray(ids, dtype=np.int32))
+    tokens, top_k = ids.shape
+    table = np.full((tokens, ID_STRIDE), -1, dtype=np.int32)
+    table[:, :top_k] = ids
+    y = np.full((tokens, top_k, latent), UNTOUCHED, dtype=F32)
     watch = (moe_slot + 1) << 48
     padded = bufs + [0] * (MAX_BUFS - len(bufs))
     pack = struct.pack(
-        f"<{MAX_BUFS}QQQQQQIIIIIIII",
+        f"<{MAX_BUFS}QQQQQIIIIIIII",
         *padded,
         x.ctypes.data,
-        ids.ctypes.data,
-        weights.ctypes.data,
+        table.ctypes.data,
         y.ctypes.data,
         watch,
         latent,
         hidden,
-        len(ids),
+        top_k,
         num_experts,
         split_slot,
         split_records,
         1 if quant else 0,
-        0,
+        tokens,
     )
     assert runner.get_op_abi_args_size("nemo_moe_routed") == len(pack), "args struct size mismatch"
     ctx = runner.make_ctx(watch_value=watch, step_id=1)
@@ -122,23 +130,35 @@ def test_synthetic(runner: CpuAbiRunner) -> None:
     table[:, n1 : n1 + s1] = rng.integers(118, 124, size=(n_exp, s1), dtype=np.uint8)
     table[:, n1 + s1 + n2 :] = rng.integers(118, 124, size=(n_exp, rec - n1 - s1 - n2), dtype=np.uint8)
     order = lex_order(n_exp)
-    x = r16(rng.standard_normal(latent).astype(F32) * 2.0)
-    ids = np.array([11, 0, 7, 10, 2], dtype=np.int32)
-    weights = rng.random(top_k).astype(F32)
+    # Two tokens; the second leaves two of its pairs to someone else.
+    x = r16(rng.standard_normal((2, latent)).astype(F32) * 2.0)
+    ids = np.array([[11, 0, 7, 10, 2], [3, -1, 11, -1, 5]], dtype=np.int32)
+
+    def want_for(quant: bool) -> np.ndarray:
+        out = np.full((2, top_k, latent), float(UNTOUCHED))
+        for t in range(2):
+            for j, e in enumerate(ids[t]):
+                if e >= 0:
+                    out[t, j] = reference(table[order.index(int(e))], latent, hidden, x[t], quant)
+        return out
+
     for quant in (False, True):
-        want = sum(float(w) * reference(table[order.index(int(e))], latent, hidden, x, quant) for e, w in zip(ids, weights))
-        got = call_kernel(runner, [table.ctypes.data], 0, x, ids, weights, latent, hidden, n_exp, 0xFFFFFFFF, 0, quant)
-        check(f"synthetic quant={quant}", got, want, 2e-5)
+        got = call_kernel(runner, [table.ctypes.data], 0, x, ids, latent, hidden, n_exp, 0xFFFFFFFF, 0, quant)
+        check(f"synthetic quant={quant}", got[ids >= 0], want_for(quant)[ids >= 0], 2e-5)
+        assert (got[1, [1, 3]] == UNTOUCHED).all(), "a skipped pair was written"
+    print("  synthetic skipped pairs left alone: PASS")
     # Split table: first 5 records in one buffer, the rest in another, as MoE slot 1.
     a, b = np.ascontiguousarray(table[:5]), np.ascontiguousarray(table[5:])
     dummy = np.zeros(rec, dtype=np.uint8)
-    want = sum(float(w) * reference(table[order.index(int(e))], latent, hidden, x, True) for e, w in zip(ids, weights))
-    got = call_kernel(runner, [dummy.ctypes.data, a.ctypes.data, b.ctypes.data], 1, x, ids, weights, latent, hidden, n_exp, 1, 5, True)
-    check("synthetic split", got, want, 2e-5)
+    got = call_kernel(runner, [dummy.ctypes.data, a.ctypes.data, b.ctypes.data], 1, x, ids, latent, hidden, n_exp, 1, 5, True)
+    check("synthetic split", got[ids >= 0], want_for(True)[ids >= 0], 2e-5)
+    # Nothing to do is not an error.
+    got = call_kernel(runner, [table.ctypes.data], 0, x, np.full((2, top_k), -1), latent, hidden, n_exp, 0xFFFFFFFF, 0, True)
+    assert (got == UNTOUCHED).all()
     # Out-of-range expert id is rejected.
     pack_bad = np.array([n_exp, 0, 1, 2, 3], dtype=np.int32)
     try:
-        call_kernel(runner, [table.ctypes.data], 0, x, pack_bad, weights, latent, hidden, n_exp, 0xFFFFFFFF, 0, True)
+        call_kernel(runner, [table.ctypes.data], 0, x[0], pack_bad, latent, hidden, n_exp, 0xFFFFFFFF, 0, True)
     except AssertionError as exc:
         assert "returned -7" in str(exc), exc
     else:
@@ -182,24 +202,22 @@ def test_real(runner: CpuAbiRunner, ckpt_dir: str) -> None:
         if len(runs) == 2:
             split = runs[0][1]
             ids[0], ids[1] = order[split - 1], order[split]  # one expert on each side of the split
-        weights = rng.random(top_k).astype(F32)
-        weights = (weights / weights.sum() * 3.16).astype(F32)
         records = np.concatenate([np.asarray(r) for r, _ in runs]).reshape(n_exp, rec) if len(runs) > 1 else None
-        want = np.zeros(latent, dtype=np.float64)
-        for e, w in zip(ids, weights):
+        want = np.zeros((1, top_k, latent), dtype=np.float64)
+        for j, e in enumerate(ids):
             rank = order.index(int(e))
             record = records[rank] if records is not None else np.asarray(runs[0][0][rank * rec : (rank + 1) * rec])
-            want += float(w) * reference(record, latent, hidden, x, True)
+            want[0, j] = reference(record, latent, hidden, x, True)
         bufs = [np.asarray(r).ctypes.data if isinstance(r, np.ndarray) else r.ctypes.data for r, _ in runs]
         split_slot, split_records = (0, runs[0][1]) if len(runs) == 2 else (0xFFFFFFFF, 0)
         t0 = time.perf_counter()
-        got = call_kernel(runner, bufs, 0, x, ids, weights, latent, hidden, n_exp, split_slot, split_records, True)
+        got = call_kernel(runner, bufs, 0, x, ids, latent, hidden, n_exp, split_slot, split_records, True)
         first_ms = (time.perf_counter() - t0) * 1e3
         check(f"layers.{layer} real experts", got, want, 2e-5)
         t0 = time.perf_counter()
         reps = 20
         for _ in range(reps):
-            call_kernel(runner, bufs, 0, x, ids, weights, latent, hidden, n_exp, split_slot, split_records, True)
+            call_kernel(runner, bufs, 0, x, ids, latent, hidden, n_exp, split_slot, split_records, True)
         warm_ms = (time.perf_counter() - t0) * 1e3 / reps
         print(f"  layers.{layer}: first call {first_ms:.2f} ms, warm {warm_ms:.2f} ms per layer call ({runner.num_workers} Python-pool workers)")
 

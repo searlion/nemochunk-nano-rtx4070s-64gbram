@@ -3,11 +3,14 @@
 Every dense weight is resident in VRAM. The routed experts stay in host RAM in
 the checkpoint's packed MXFP4 layout, one copy, used two ways:
 
-- `decode` (one token): the CPU worker evaluates the ten chosen experts while the
-  GPU does the block's mixer and shared expert.
+- `decode` (one token): the GPU evaluates the chosen experts whose records are
+  in its VRAM cache and the CPU worker the others, while the GPU does the
+  block's mixer and shared expert. Both sides give the same bits for a pair, so
+  the cache changes speed only. Topology `uva` only; without it the worker
+  evaluates all ten.
 - `prefill` (a chunk of tokens, topology `uva` only): the GPU copies the records
-  the chunk needs from pinned host memory into a VRAM pool and evaluates them
-  itself; no CPU worker is involved.
+  the chunk needs from pinned host memory into the tail of the cache pool and
+  evaluates them itself; no CPU worker is involved.
 
 Topology `cpu_all` leaves the experts in an unpinned page-cache mapping
 (`pin_strategy: "none"`), which the GPU cannot read: prompts are then walked
@@ -26,9 +29,14 @@ from typing import Any
 MIXERS = {"M": "gdp", "*": "dsa"}
 FFNS = {"-": "dense", "E": "moe"}
 MAX_EXPERT_BUFS = 32
-CPU_ARGS_BYTES = 8 * MAX_EXPERT_BUFS + 4 * 8 + 8 + 8 * 4
+CPU_ARGS_BYTES = 8 * MAX_EXPERT_BUFS + 3 * 8 + 8 + 8 * 4
 PAIR_STRIDE = 16  # slots per token in the (token, expert) pair tables
 EXP_BATCH = 8  # pairs of one expert the GPU expert kernels evaluate per decoded weight row
+EXP_ROWS = 32  # output rows per block of the GPU expert kernels (16 threads each)
+SCRATCH_SLOTS = 512  # pool slots a prefill chunk uses for the records of one layer
+PROMOTE_MAX = 2  # records a decode step may bring into the cache per layer
+CACHE_DECAY = 0.5 ** (1.0 / 64.0)  # use counts halve every 64 tokens
+CACHE_MARGIN = 1.0  # a record replaces a cached one only if used this much more
 
 
 def read_headers(checkpoint: Path) -> dict[str, dict[str, Any]]:
@@ -198,6 +206,7 @@ def build_manifest(
     pin_experts: bool = False,
     max_tokens: int = 1,
     dsa_topk: int | None = None,
+    cache_slots: int = 0,
 ) -> dict[str, Any]:
     mods = build_index.get("modules", {})
     for req in ("nemo_core", "nemo_moe_cpu"):
@@ -238,11 +247,17 @@ def build_manifest(
         raise SystemExit("Kernel limits: GDP key dim <= 128 and a multiple of 8, attention heads a multiple of 4.")
     if head_dim != 256 or n_exp > 512 or top_k > 16 or topk > 2048 or ihd != 128 or iheads > 8:
         raise SystemExit("Kernel limits: head_dim 256, at most 512 experts, top_k <= 16, dsa topk <= 2048, index head 128.")
-    if ehid != 4096 or latent % 32 or latent > 768:
-        raise SystemExit("GPU expert kernels assume expert hidden 4096 and a latent of at most 768, a multiple of 32.")
+    if ehid != 4096 or latent % 128 or latent > 768:
+        raise SystemExit("GPU expert kernels assume expert hidden 4096 and a latent of at most 768, a multiple of 128.")
     gpu_prefill = pin_experts and max_tokens > 1
     if max_tokens > 1 and not pin_experts:
         raise SystemExit("Chunked prefill needs the experts readable by the GPU: use topology `uva`.")
+    # The pool holds the decode cache; a prefill chunk borrows its last SCRATCH_SLOTS slots.
+    pool_slots = max(int(cache_slots), SCRATCH_SLOTS if gpu_prefill else 0) if pin_experts else 0
+    if cache_slots and not pin_experts:
+        raise SystemExit("The VRAM expert cache needs the experts readable by the GPU: use topology `uva`.")
+    if pool_slots > 8192:
+        raise SystemExit("Kernel limit: at most 8192 expert cache slots.")
 
     blocks = parse_blocks(params["hybrid_layer_pattern"])
     if num_blocks is not None:
@@ -338,22 +353,32 @@ def build_manifest(
         work("routed_up", "bf16", ["tokens", "DIM"])
         for name in ("mb.ready", "mb.done"):
             mb.add_buffer(name, {"arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace"})
-        mb.add_buffer("mb.x", {"arena": "mailbox", "dtype": "f32", "shape": [latent], "align": 64, "kind": "workspace"})
-        mb.add_buffer("mb.ids", {"arena": "mailbox", "dtype": "i32", "shape": [16], "align": 64, "kind": "workspace"})
-        mb.add_buffer("mb.w", {"arena": "mailbox", "dtype": "f32", "shape": [16], "align": 64, "kind": "workspace"})
-        mb.add_buffer("mb.y", {"arena": "mailbox", "dtype": "f32", "shape": [latent], "align": 64, "kind": "workspace"})
-        if gpu_prefill:
+        # One decode step's work for the CPU: latent inputs, the experts it has to
+        # evaluate per token (-1: none) and their outputs, one row per pair.
+        mb.add_buffer("mb.x", {"arena": "mailbox", "dtype": "f32", "shape": [1, latent], "align": 64, "kind": "workspace"})
+        mb.add_buffer("mb.ids", {"arena": "mailbox", "dtype": "i32", "shape": [1, PAIR_STRIDE], "align": 64, "kind": "workspace"})
+        mb.add_buffer("mb.y", {"arena": "mailbox", "dtype": "f32", "shape": [1, top_k, latent], "align": 64, "kind": "workspace"})
+        work("pair_id", "i32", ["tokens", PAIR_STRIDE])
+        work("pair_slot", "i32", ["tokens", PAIR_STRIDE])
+        work("pair_w", "f32", ["tokens", PAIR_STRIDE])
+        work("routed_y", "f32", ["tokens", latent])
+        # The expert cache: all zeros is the empty cache, so a reset that does not
+        # preserve it needs no init call. See nemo_moe_cache in nemo_core.cu.
+        keep = {"arena": "vram", "kind": "carry", "preserve_on_reset": True}
+        mb.add_buffer("exp.map", {**keep, "dtype": "i32", "shape": [len(moe_blocks), n_exp]})
+        mb.add_buffer("exp.freq", {**keep, "dtype": "f32", "shape": [len(moe_blocks), n_exp]})
+        mb.add_buffer("exp.owner", {**keep, "dtype": "i32", "shape": [max(pool_slots, 1)], "fill": "cache_slot_owner"})
+        work("exp_req", "i32", [PROMOTE_MAX, 2])
+        if pool_slots:
             mb.add_buffer("exp.rank", {"arena": "vram", "dtype": "i32", "shape": [n_exp], "kind": "carry"})
-            work("exp_need", "u32", [n_exp])
-            work("exp_pool", "u8", [n_exp, rec_bytes])
-            work("pair_slot", "i32", ["tokens", PAIR_STRIDE])
-            work("pair_w", "f32", ["tokens", PAIR_STRIDE])
+            mb.add_buffer("exp.pool", {**keep, "dtype": "u8", "shape": [pool_slots, rec_bytes]})
             work("moe_latent_q", "bf16", ["tokens", latent])
-            work("exp_order", "i32", ["tokens", top_k])
-            work("exp_batch", "i32", [-(-max_tokens * top_k // EXP_BATCH) + n_exp + 1, 4])
             work("exp_hid", "bf16", ["tokens", top_k, ehid])
             work("exp_ypair", "f32", ["tokens", top_k, latent])
-            work("routed_y", "f32", ["tokens", latent])
+        if gpu_prefill:
+            work("exp_need", "u32", [n_exp])
+            work("exp_order", "i32", ["tokens", top_k])
+            work("exp_batch", "i32", [-(-max_tokens * top_k // EXP_BATCH) + n_exp + 1, 4])
 
     # ---- ops -------------------------------------------------------------
     bf, fl, iv = "buffer<bf16>@vram", "buffer<f32>@vram", "buffer<i32>@vram"
@@ -443,15 +468,54 @@ def build_manifest(
     split_slot, split_records = 0xFFFFFFFF, 0
     if moe_blocks:
         mb_f, mb_i, mb_u = "buffer<f32>@mailbox", "buffer<i32>@mailbox", "buffer<u64>@mailbox"
+        u8v, u8h, uv = "buffer<u8>@vram", "buffer<u8>@ram_exp", "buffer<u32>@vram"
+        pairs = {"mul": ["tokens", top_k]}
         mb.add_op(
-            "moe_publish",
+            "moe_route_dec",
             {
-                "params": [f"in {fl}", f"in {fl}", f"in {bf}", f"out {mb_f}", f"out {mb_i}", f"out {mb_f}", f"out {mb_u}", f"out {mb_u}", "u32", "u32", "u32", "u32", "f32"],
-                "impl": {"launches": [launch("nemo_moe_publish", 1, 512)]},
+                "params": [f"in {fl}", f"in {fl}", f"in {bf}", f"in {iv}", f"out {iv}", f"out {iv}", f"out {fl}", f"out {mb_f}", f"out {mb_i}", "u32", "u32", "u32", "f32", "u32", f"in {iv}"],
+                "impl": {"launches": [launch("nemo_moe_route_dec", "tokens", 512)]},
+            },
+        )
+        mb.add_op(
+            "moe_cache",
+            {
+                "params": [f"in {iv}", f"in {iv}", f"in {iv}", f"inout {iv}", f"inout {iv}", f"inout {fl}", f"out {iv}", f"out {mb_u}", f"out {mb_u}", "u32", "u32", "u32", "u32", "u32", "f32", "f32", "u32"],
+                "impl": {"launches": [launch("nemo_moe_cache", 1, 512)]},
             },
         )
         mb.add_op("moe_wait", {"params": [f"in {mb_u}"], "impl": {"launches": [{"entry": "memop:wait_u64_ge", "args": [{"param": 0}, {"u64": 1}]}]}})
-        mb.add_op("rms_f32", {"params": [f"in {mb_f}", f"in {bf}", f"out {bf}", "u32", "f32"], "impl": {"launches": [launch("nemo_rms_f32", 1, 256)]}})
+        mb.add_op(
+            "exp_sum_mix",
+            {
+                "params": [f"in {fl}", f"in {mb_f}", f"in {iv}", f"in {iv}", f"in {fl}", f"out {fl}", "u32", "u32", "u32", "u32"],
+                "impl": {"launches": [launch("nemo_exp_sum_mix", per_tokens(latent, 256), 256)]},
+            },
+        )
+        mb.add_op("rms_f32_v", {"params": [f"in {fl}", f"in {bf}", f"out {bf}", "u32", "f32"], "impl": {"launches": [launch("nemo_rms_f32", "tokens", 256)]}})
+        if pool_slots:
+            mb.add_op("lex_lut", {"params": [f"out {iv}", "u32"], "impl": {"launches": [launch("nemo_lex_lut", -(-n_exp // 256), 256)]}})
+            mb.add_op(
+                "exp_w1_one",
+                {
+                    "params": [f"in {u8v}", f"in {iv}", f"in {bf}", f"out {bf}", "u32", "u32", "u32", "u32", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_w1_one", [ehid // EXP_ROWS, pairs, 1], 512)]},
+                },
+            )
+            mb.add_op(
+                "exp_w2_one",
+                {
+                    "params": [f"in {u8v}", f"in {iv}", f"in {bf}", f"out {fl}", "u32", "u32", "u32", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_w2_one", [latent // EXP_ROWS, pairs, 1], 512)]},
+                },
+            )
+            mb.add_op(
+                "exp_promote",
+                {
+                    "params": [f"in {u8h}", f"in {u8h}", f"inout {u8v}", f"in {iv}", "u32", "u32"],
+                    "impl": {"launches": [launch("nemo_exp_promote", [-(-rec_bytes // (16 * 256)), PROMOTE_MAX, 1], 256)]},
+                },
+            )
 
         for slot, blk in enumerate(moe_blocks):
             runs = expert_buffers(tensors, blk["ffn_idx"], n_exp)
@@ -471,13 +535,13 @@ def build_manifest(
         nb = len(expert_bufs)
         fields = [{"at": 8 * i, "param": i} for i in range(nb)]
         base = 8 * MAX_EXPERT_BUFS
-        fields += [{"at": base + 8 * i, "param": nb + i} for i in range(5)]  # x, ids, w, y, watch_value
-        scalars = [latent, ehid, top_k, n_exp, split_slot, split_records, 1 if act_quant else 0, 0]
-        fields += [{"at": base + 40 + 4 * i, "u32": v} for i, v in enumerate(scalars)]
+        fields += [{"at": base + 8 * i, "param": nb + i} for i in range(4)]  # x, ids, y, watch_value
+        scalars = [latent, ehid, top_k, n_exp, split_slot, split_records, 1 if act_quant else 0, 1]
+        fields += [{"at": base + 32 + 4 * i, "u32": v} for i, v in enumerate(scalars)]
         mb.add_op(
             "moe_cpu",
             {
-                "params": ["in buffer<u8>@ram_exp"] * nb + [f"in {mb_f}", f"in {mb_i}", f"in {mb_f}", f"out {mb_f}", "u64"],
+                "params": ["in buffer<u8>@ram_exp"] * nb + [f"in {mb_f}", f"in {mb_i}", f"out {mb_f}", "u64"],
                 "impl": {"launches": [{"module": "nemo_moe_cpu", "entry": "nemo_moe_routed", "params": [f"bytes<{CPU_ARGS_BYTES}>"], "args": [{"pack": {"size": CPU_ARGS_BYTES, "fields": fields}}]}]},
             },
         )
@@ -489,16 +553,15 @@ def build_manifest(
                 "threads": {"calib": "CPU_WORKERS"},
                 "spin_budget": 32768,
                 "watch": {"buf": "mb.ready", "mode": "nonzero_u64", "clear_on_ack": True},
-                "reads": expert_bufs + ["mb.x", "mb.ids", "mb.w"],
+                "reads": expert_bufs + ["mb.x", "mb.ids"],
                 "writes": ["mb.y"],
                 "op": "moe_cpu",
-                "args": [{"buf": b} for b in expert_bufs] + [{"buf": "mb.x"}, {"buf": "mb.ids"}, {"buf": "mb.w"}, {"buf": "mb.y"}, {"watch_value": True}],
+                "args": [{"buf": b} for b in expert_bufs] + [{"buf": "mb.x"}, {"buf": "mb.ids"}, {"buf": "mb.y"}, {"watch_value": True}],
                 "signal": {"buf": "mb.done", "mode": "store_release_u64", "value": 1},
             },
         )
         if gpu_prefill:
-            u8v, u8h, uv = "buffer<u8>@vram", "buffer<u8>@ram_exp", "buffer<u32>@vram"
-            mb.add_op("lex_lut", {"params": [f"out {iv}", "u32"], "impl": {"launches": [launch("nemo_lex_lut", -(-n_exp // 256), 256)]}})
+            mb.add_op("cache_release", {"params": [f"inout {iv}", f"inout {iv}", "u32", "u32"], "impl": {"launches": [launch("nemo_cache_release", -(-SCRATCH_SLOTS // 256), 256)]}})
             mb.add_op("zero_need", {"params": [f"out {uv}", "u32"], "impl": {"launches": [launch("nemo_zero_u32", -(-n_exp // 256), 256)]}})
             mb.add_op(
                 "moe_route",
@@ -521,21 +584,20 @@ def build_manifest(
                 "exp_w1",
                 {
                     "params": [f"in {u8v}", f"in {iv}", f"in {iv}", f"in {bf}", f"out {bf}", "u32", "u32", "u32", "u32", "u32"],
-                    "impl": {"launches": [launch("nemo_exp_w1", [ehid // 256, batches, 1], 256)]},
+                    "impl": {"launches": [launch("nemo_exp_w1", [ehid // EXP_ROWS, batches, 1], 256)]},
                 },
             )
             mb.add_op(
                 "exp_w2",
                 {
                     "params": [f"in {u8v}", f"in {iv}", f"in {iv}", f"in {bf}", f"out {fl}", "u32", "u32", "u32"],
-                    "impl": {"launches": [launch("nemo_exp_w2", [-(-latent // 256), batches, 1], 256)]},
+                    "impl": {"launches": [launch("nemo_exp_w2", [latent // 16, batches, 1], 256)]},
                 },
             )
             mb.add_op(
                 "exp_sum",
                 {"params": [f"in {fl}", f"in {iv}", f"in {fl}", f"out {fl}", "u32", "u32", "u32", "u32"], "impl": {"launches": [launch("nemo_exp_sum", per_tokens(latent, 256), 256)]}},
             )
-            mb.add_op("rms_f32_v", {"params": [f"in {fl}", f"in {bf}", f"out {bf}", "u32", "f32"], "impl": {"launches": [launch("nemo_rms_f32", "tokens", 256)]}})
 
     em.weight("ram.embed", "bf16", [vocab, dim], ["tok_embeddings.weight"], arena="ram_pool")
 
@@ -559,6 +621,9 @@ def build_manifest(
     def emit_program(gpu_experts: bool) -> list[dict[str, Any]]:
         """The forward pass over a chunk; routed experts on the GPU or on the CPU worker."""
         em.calls = []
+        scratch = (pool_slots - SCRATCH_SLOTS) * rec_bytes  # where a chunk's records go in the pool
+        if gpu_experts and moe_blocks:
+            em.call("cache_release", "cache_release", [buf("exp.map"), buf("exp.owner"), u32(pool_slots - SCRATCH_SLOTS), u32(pool_slots)])
         em.call(
             "embed",
             "embed_wide",
@@ -593,18 +658,27 @@ def build_manifest(
                     # The host-to-VRAM copy of this layer's records is bound by the PCIe link, not
                     # by the GPU: it runs on a side lane while lane 0 does the mixer and the shared
                     # expert, and the expert kernels wait for it.
-                    em.call(f"{tag}.fetch", "exp_fetch", [buf(host_a), buf(host_b), buf("exp_pool"), buf("exp_need"), u32(first), u32(rec_bytes)], lane=1, after=[len(em.calls) - 1])
+                    em.call(f"{tag}.fetch", "exp_fetch", [buf(host_a), buf(host_b), buf("exp.pool", scratch), buf("exp_need"), u32(first), u32(rec_bytes)], lane=1, after=[len(em.calls) - 1])
                     fetch_call = len(em.calls) - 1
                     xq = quantise(f"{tag}.latent_quant", "moe_latent", "moe_latent_q", latent)
                     em.call(f"{tag}.group", "exp_group", [buf("pair_slot"), buf("exp_order"), buf("exp_batch"), u32(n_exp), u32(top_k), u32(PAIR_STRIDE), {"var": "tokens"}])
                 else:
                     em.call(
+                        f"{tag}.route",
+                        "moe_route_dec",
+                        [buf("router_logits"), buf(rbias), buf("moe_latent"), buf("exp.map", moe_slot * n_exp * 4), buf("pair_id"), buf("pair_slot"), buf("pair_w"), buf("mb.x"), buf("mb.ids"), u32(n_exp), u32(top_k), u32(latent), f32(routed_scale), u32(PAIR_STRIDE), cu],
+                    )
+                    # Rings the worker for the pairs the cache does not hold; the GPU does the rest
+                    # of the block, its own pairs included, while the worker runs.
+                    em.call(
                         f"{tag}.publish",
-                        "moe_publish",
-                        [buf("router_logits"), buf(rbias), buf("moe_latent"), buf("mb.x"), buf("mb.ids"), buf("mb.w"), buf("mb.done"), buf("mb.ready"), u32(moe_slot), u32(n_exp), u32(top_k), u32(latent), f32(routed_scale)],
+                        "moe_cache",
+                        [buf("pair_id"), buf("pair_slot"), buf("exp.rank" if pool_slots else "pair_id"), buf("exp.map"), buf("exp.owner"), buf("exp.freq"), buf("exp_req"), buf("mb.done"), buf("mb.ready"), u32(moe_slot), u32(n_exp), u32(PAIR_STRIDE), u32(pool_slots), u32(PROMOTE_MAX if pool_slots else 0), f32(CACHE_DECAY), f32(CACHE_MARGIN), {"var": "tokens"}],
                         triggers_worker="moe_worker",
                         bypass_signals=["mb.done"],
                     )
+                    if pool_slots:
+                        xq = quantise(f"{tag}.latent_quant", "moe_latent", "moe_latent_q", latent)
 
             if blk["mixer"] == "gdp":
                 gi = gdp_blocks.index(blk)
@@ -690,15 +764,25 @@ def build_manifest(
                     em.call(
                         f"{tag}.exp_w1",
                         "exp_w1",
-                        [buf("exp_pool"), buf("exp_order"), buf("exp_batch"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(q_mode), u32(rec_bytes)],
+                        [buf("exp.pool", scratch), buf("exp_order"), buf("exp_batch"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(q_mode), u32(rec_bytes)],
                         after=[fetch_call],
                     )
-                    em.call(f"{tag}.exp_w2", "exp_w2", [buf("exp_pool"), buf("exp_order"), buf("exp_batch"), buf("exp_hid"), buf("exp_ypair"), u32(latent), u32(ehid), u32(rec_bytes)])
+                    em.call(f"{tag}.exp_w2", "exp_w2", [buf("exp.pool", scratch), buf("exp_order"), buf("exp_batch"), buf("exp_hid"), buf("exp_ypair"), u32(latent), u32(ehid), u32(rec_bytes)])
                     em.call(f"{tag}.exp_sum", "exp_sum", [buf("exp_ypair"), buf("pair_slot"), buf("pair_w"), buf("routed_y"), u32(latent), u32(top_k), u32(PAIR_STRIDE), {"var": "tokens"}])
                     em.call(f"{tag}.routed_norm", "rms_f32_v", [buf("routed_y"), buf(rnorm), buf("routed_n"), u32(latent), f32(eps)])
                 else:
+                    if pool_slots:
+                        host_a, host_b, first = slot_bufs[moe_slot]
+                        em.call(f"{tag}.exp_w1", "exp_w1_one", [buf("exp.pool"), buf("pair_slot"), buf(xq), buf("exp_hid"), u32(latent), u32(ehid), u32(top_k), u32(q_mode), u32(rec_bytes), u32(PAIR_STRIDE)])
+                        em.call(f"{tag}.exp_w2", "exp_w2_one", [buf("exp.pool"), buf("pair_slot"), buf("exp_hid"), buf("exp_ypair"), u32(latent), u32(ehid), u32(top_k), u32(rec_bytes), u32(PAIR_STRIDE)])
+                        em.call(f"{tag}.promote", "exp_promote", [buf(host_a), buf(host_b), buf("exp.pool"), buf("exp_req"), u32(first), u32(rec_bytes)])
                     em.call(f"{tag}.wait_cpu", "moe_wait", [buf("mb.done")])
-                    em.call(f"{tag}.routed_norm", "rms_f32", [buf("mb.y"), buf(rnorm), buf("routed_n"), u32(latent), f32(eps)])
+                    em.call(
+                        f"{tag}.exp_sum",
+                        "exp_sum_mix",
+                        [buf("exp_ypair" if pool_slots else "pair_w"), buf("mb.y"), buf("pair_id"), buf("pair_slot"), buf("pair_w"), buf("routed_y"), u32(latent), u32(top_k), u32(PAIR_STRIDE), {"var": "tokens"}],
+                    )
+                    em.call(f"{tag}.routed_norm", "rms_f32_v", [buf("routed_y"), buf(rnorm), buf("routed_n"), u32(latent), f32(eps)])
                 gemm(f"{tag}.up_proj", buf("routed_n"), up, "routed_up", dim, latent)
                 write(f"{tag}.write_ffn", fconn, "routed_up", "ffn_out")
 
@@ -722,7 +806,7 @@ def build_manifest(
             {"label": "zero_conv", "op": "zero_bf16", "args": [buf("st.gdp_conv"), u32(len(gdp_blocks) * 3 * cdim // 2)]},
             {"label": "zero_h", "op": "zero_f32", "args": [buf("st.gdp_h"), u32(len(gdp_blocks) * vh * vd * kd)]},
         ]
-    if gpu_prefill and moe_blocks:
+    if pool_slots and moe_blocks:
         init_calls.append({"label": "expert_rank", "op": "lex_lut", "args": [buf("exp.rank"), u32(n_exp)]})
     if init_calls:
         mb.add_program("init", {"init": True, "calls": init_calls})

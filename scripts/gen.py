@@ -1479,6 +1479,7 @@ def main(argv: list[str] | None = None) -> None:
             pin_experts=str(profile_cfg.get("topology", "cpu_all")) == "uva",
             max_tokens=int(profile_cfg.get("max_tokens", 1)),
             dsa_topk=int(profile_cfg["dsa_topk"]) if "dsa_topk" in profile_cfg else None,
+            cache_slots=int(profile_cfg.get("expert_cache_slots", 0)),
         )
     else:
         manifest = generate_starter_manifest(

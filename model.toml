@@ -79,10 +79,11 @@ workload = "workloads/slice_guard.toml"
 guard = "workloads/slice_guard.toml"
 
 [profiles.agent]
-description = "Long agentic sessions: experts pinned in RAM, chunked GPU prefill, sparse-attention index for long context"
+description = "Long agentic sessions: experts pinned in RAM, VRAM expert cache, chunked GPU prefill, sparse-attention index for long context"
 topology = "uva"
 max_tokens = 1024
 serve_max_context = 32768
+expert_cache_slots = 512      # decode-time VRAM cache of hot experts, 3.19 MiB a slot; prefill chunks borrow the last 512
 kv_mode = "direct"
 workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
