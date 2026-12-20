@@ -84,6 +84,32 @@ Results in [the measurements](../results/2026-12-20-cache-and-q8.md).
 rounded. On these samples the effect is within the spread between builds, but
 the samples are small (15 positions, 50 questions).
 
+## Third round: speculation, columns, tensor cores, byte caches
+
+Results in [the measurements](../results/2026-12-21-speculation-and-tensor-cores.md).
+
+| Question | Check | Result |
+| :--- | :--- | :--- |
+| Does speculation change the output? | Plain against speculative decoding, 300 tokens | identical, 300 of 300 |
+| | Every kernel of a speculative step, 1 to 4 rows against single rows (`test_keep_rollback`, `test_spec`, the `q8_gemm` row tests) | bit-identical |
+| Do the column-ordered expert matrices change anything? | Rewritten matrices read back against the checkpoint | 14,848 matrices, exact |
+| | CPU and GPU, rows against columns (`test_expert_parity.py`, `test_nemo_moe_cpu.py`) | bit-identical |
+| Do the byte caches change anything? | Attention and index kernels on byte rows against BF16 rows, zero rows and tiny scales included | bit-identical |
+| | 5 blocks against the oracle (`block0_agent`) | unchanged: max KL 0.0030, top token 15 of 16 |
+| How far are the tensor-core prompt kernels from exact? | Index scores against FP64 | 1.3e-7 relative, as good as the FP32 kernel |
+| | Expert products against FP64 | 2.2e-6 relative (FP32 loop: under 2e-6) |
+| | 5 blocks against the oracle (`block0_agent_q8`) | max KL 0.0105, mean 0.0024, top token 16 of 16, as before |
+| Does it still answer correctly? | GSM8K, first 200, `agent_q8` | 193 of 200 (194 on the build before the tensor cores; the two agree on 198 answers) |
+| | The same 200 on `agent` (exact weights) | 195 of 200 |
+| | The same 200 on nemochonk-engine | 195 of 200 |
+| | Log questions at 25,713, 100,071 and 251,486 tokens, agent task | all correct |
+
+Decoding stays exact in the strong sense: GPU and CPU experts agree bit for
+bit, so the output does not depend on the expert cache, and speculation gives
+the plain tokens. Prompt chunks do not match one-token decoding bit for bit and
+did not before this round either; the tensor cores change the order of their
+sums again.
+
 ## A defect these checks found
 
 Test 5 first failed: two identical runs disagreed. The cause was a race in the
@@ -104,8 +130,9 @@ repeats routing 20 times.
   token). Graph replay and cache eviction invariants pass exactly.
 - **Not compared against a running reference.** vLLM cannot run this model on
   this machine, so the oracle is a reimplementation from its source.
-- **Small samples.** 50 GSM8K questions, zero-shot, is a smoke test and not the
-  published benchmark protocol. One long-context retrieval, one agent task.
+- **Small samples.** 200 GSM8K questions, zero-shot, is a smoke test and not
+  the published benchmark protocol. Three long-context retrievals (all with the
+  answer near the end of the prompt), one agent task.
 - **Not run**: GPU memory-error tooling (`compute-sanitizer`).
 
 ## Running the checks

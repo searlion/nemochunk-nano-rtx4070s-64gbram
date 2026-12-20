@@ -158,3 +158,17 @@ expert_cols = true            # experts' second matrix by columns: only those wi
 kv_mode = "direct"
 workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
+
+[profiles.agent_q8_256k]
+description = "agent_q8 with the model's full 262,144 tokens of context, paid for with 412 of the cached experts"
+topology = "uva"
+max_tokens = 4096
+serve_max_context = 262144
+expert_cache_slots = 1024     # the least there can be: prefill chunks borrow 1024
+fetch_ahead = true            # copy a layer's records while the layer before it runs
+spec_tokens = 3               # a decode step takes up to two guesses of the MTP layer along
+dense_q8 = "all"
+expert_cols = true            # experts' second matrix by columns: only those with a nonzero input are read
+kv_mode = "direct"
+workload = "workloads/serve.toml"
+guard = "workloads/guard.toml"

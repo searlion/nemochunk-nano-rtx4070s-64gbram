@@ -47,6 +47,26 @@ Measured after the table above, same prompt
 reads slightly slower than before. `agent_q8` does not serve the exact
 weights: say "8-bit dense weights" whenever its numbers are quoted.
 
+### Third round: speculation, tensor cores, 128k context
+
+Same prompt, warm (the second prompt of a process)
+([measurements](../results/2026-12-21-speculation-and-tensor-cores.md)).
+
+| | `agent_q8` before | `agent_q8` now | `agent_q8_128k` |
+| :--- | ---: | ---: | ---: |
+| Reading | 417 tokens/s | 1,829 tokens/s | 1,828 tokens/s |
+| Writing, sampled | 51 tokens/s | 56 tokens/s | 56 tokens/s |
+| Writing, greedy (speculative), 600 tokens through the server | | 64-69 tokens/s | 60-68 tokens/s |
+| 25,713-token log question | 54.5 s | 15.0 s | 15.1 s |
+| 100,071-token log question | over the limit | over the limit | 50.0 s |
+| Agent task (5 turns) | 50.0 s | 18.7 s | 18.8 s |
+
+`agent` (exact weights) now reads at 499 tokens/s; its writing speed did not
+change (39 tokens/s; it has no speculation).
+
+Against the baseline, `agent_q8` reads about 60 times and writes about twice as
+fast; it is not the reference's exact model (see [quality.md](quality.md)).
+
 ## What it means for an agent
 
 Agent sessions are dominated by reading: each tool result is new prompt text,
@@ -99,6 +119,8 @@ One machine, one run each unless a range is given. Full tables:
 
 - Fine: "about 10x faster prompt processing than the project's own first build,
   on the same hardware."
+- Fine: "with 8-bit dense weights, about 1,800 prompt tokens/s and 65 generated
+  tokens/s (greedy) on an RTX 4070 SUPER with 64 GB of RAM."
 - Avoid: "10x faster than vLLM" or "than Mistral's implementation". No such
   comparison was made.
 - Avoid: "34 tokens/s" without saying it is the writing speed. Reading and

@@ -3,8 +3,8 @@
 Run [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 (95B parameters, 7B active per token, 59 GiB checkpoint) on one 12 GiB GPU as
 a local backend for coding agents: an OpenAI-compatible server with tool
-calls, 32k tokens of context, and a prompt cache that carries over from one
-turn to the next.
+calls, up to the model's full 262,144 tokens of context, and a prompt cache that carries over from
+one turn to the next.
 
 This repository is a model package for the
 [`kern-edge`](https://github.com/pegainfer-project/kern-edge) runtime: the
@@ -13,25 +13,30 @@ download those from Mistral's Hugging Face repository and this package builds
 its own cache from them (about 8 minutes, once).
 
 Measured on an RTX 4070 SUPER + Ryzen 5 7600 + 64 GB DDR5
-([all measurements](results/2026-12-20-agent-profile.md); write-ups of the
-[speed-up](docs/speedup.md), [what was changed](docs/optimizations.md) and
-[the quality checks](docs/quality.md)):
+([latest measurements](results/2026-12-21-speculation-and-tensor-cores.md); write-ups of the
+[speed-up](docs/speedup.md), [what was changed](docs/optimizations.md),
+[the quality checks](docs/quality.md) and
+[a comparison with nemochonk-engine](docs/comparison.md)):
 
-| | `agent` (exact weights) | `agent_q8` (8-bit dense weights) |
-| :--- | :--- | :--- |
-| Reading new prompt tokens (files, tool results) | 334 tokens/s | 417 tokens/s |
-| Writing tokens | 39 tokens/s | 51 tokens/s |
-| Context | 32,768 tokens | 32,768 tokens |
-| A turn that adds 50 tokens to an 18.5k-token conversation | 1.4 s (before the expert cache) | 1.3 s |
-| A turn that reads an 18,000-token tool result | 49 s (before the expert cache) | 37 s |
-| Load | about 30 s warm, about 55 s cold | about 30 s warm |
-| Memory while running | 11.6 GiB VRAM, 47 GiB RAM (pinned) | 11.7 GiB VRAM, 47 GiB RAM (pinned) |
+| | `agent` (exact weights) | `agent_q8` (8-bit dense weights) | `agent_q8_128k` |
+| :--- | :--- | :--- | :--- |
+| Reading new prompt tokens (files, tool results) | 499 tokens/s | 1,829 tokens/s | 1,828 tokens/s |
+| Writing tokens, greedy (speculative) | 39 tokens/s (no speculation) | 64-69 tokens/s | 60-68 tokens/s |
+| Writing tokens, sampled (no speculation) | 39 tokens/s | 56 tokens/s | 56 tokens/s |
+| Context | 32,768 tokens | 32,768 tokens | 131,072 tokens |
+| Question about a 25,713-token log | | 15.0 s | 15.1 s |
+| Question about a 100,071-token log | | | 50.0 s |
+| Five-turn agent task with tool calls, 19k tokens | | 18.7 s | 18.8 s |
+| Load | about 30 s warm, about 55 s cold | about 30 s warm | about 30 s warm |
+| Memory while running | 11.6 GiB VRAM, 47 GiB RAM (pinned) | 11.3 GiB VRAM, 47 GiB RAM (pinned) | 11.2 GiB VRAM, 47 GiB RAM (pinned) |
 
-`agent` serves the checkpoint's weights as they are. `agent_q8` rounds the
-dense matrices the reference keeps in BF16 to 8-bit integers (0.83% relative
-error; the FP8 ones are stored exactly) and uses the VRAM that frees for a
-larger expert cache and 4,096-token chunks:
-[measurements](results/2026-12-20-cache-and-q8.md).
+`agent` serves the checkpoint's weights as they are. The `agent_q8` profiles
+round the dense matrices the reference keeps in BF16 to 8-bit integers (0.83%
+relative error; the FP8 ones are stored exactly) and use the VRAM that frees for
+a larger expert cache and 4,096-token chunks. `agent_q8_128k` trades 226 cached
+experts for four times the context and writes about 2% slower;
+`agent_q8_256k` (262,144 tokens, 1,024 cached experts) answered a question about
+a 251,486-token log in 139 s and writes at 63-67 tokens/s.
 
 ## What you need
 
@@ -40,7 +45,7 @@ larger expert cache and 4,096-token chunks:
 | GPU | NVIDIA, 12 GiB. Built and tested on an RTX 4070 SUPER only. |
 | CPU | x86-64 with AVX-512 BF16: AMD Zen 4 or later, Intel Sapphire Rapids or later. Check with `grep -c avx512_bf16 /proc/cpuinfo`. |
 | RAM | 64 GB. The default profile pins 47 GiB. |
-| Disk | About 115 GiB on an SSD: 59 for the checkpoint, 54 for the cache. |
+| Disk | About 115 GiB on an SSD: 59 for the checkpoint, 54 for the cache. The `agent_q8` profiles need 80 GiB more. |
 | OS | Linux with a recent NVIDIA driver. |
 | Tools | CUDA toolkit (`nvcc`; tested with 13.0), Rust 1.85 or later, [`uv`](https://docs.astral.sh/uv/), the Hugging Face CLI (`hf`). |
 
@@ -84,8 +89,8 @@ python scripts/gen.py --machine machine.toml --profile agent --checkpoint "$NEMO
 The last command should print a line starting with `Verified:`. It writes
 `kern-edge.toml`, which is what `--target agent` below refers to.
 
-Optional, for the faster `agent_q8` profile (4 GiB and a second 51 GiB cache
-on disk, about 9 minutes):
+Optional, for the faster `agent_q8` profiles (28 GiB of rewritten weights and a
+second 52 GiB cache on disk, about 11 minutes; both profiles use the same cache):
 
 ```bash
 python scripts/gen.py --machine machine.toml --profile agent_q8 --checkpoint "$NEMO_CKPT" --no-verify
@@ -100,7 +105,9 @@ python scripts/gen.py --machine machine.toml --profile agent_q8 --checkpoint "$K
 
 `quantise_dense.py` prints how many values it stored exactly and the rounding
 error of the rest. Then use `--target agent_q8` wherever the text below says
-`--target agent`.
+`--target agent`. For 128k or 256k tokens of context, generate `agent_q8_128k` or
+`agent_q8_256k` the same way with the same two directories (the last command
+only) and use that target.
 
 Keep the checkpoint directory: the runtime checks the cache against it at every
 start.
@@ -136,6 +143,11 @@ curl http://127.0.0.1:8012/v1/chat/completions -H 'content-type: application/jso
 The reply carries `tool_calls` in the OpenAI format and the model's reasoning
 in `reasoning_content`. Streaming works. `reasoning_effort` (`low`, `high`,
 `max`) is passed through to the chat template.
+
+Use `temperature: 0` where you can. Greedy requests on the `agent_q8` profiles
+write with speculative decoding (the model's own MTP layer guesses the next one
+or two tokens): about 65 tokens/s instead of 56, with exactly the tokens plain
+decoding would give. Sampled requests use plain decoding.
 
 To see a whole agent loop run against your server (three read-only tools on a
 generated workspace):
@@ -176,8 +188,10 @@ step 4. The four full-size profiles other than `agent_q8` share the one cache.
 
 | Profile | Use |
 | :--- | :--- |
-| `agent` | Default. Experts pinned in RAM with the 512 most used cached in VRAM, prompts read in 1,024-token chunks on the GPU, 32k context. |
-| `agent_q8` | Dense weights one byte a value, 1,280 cached experts, 4,096-token chunks: reads 25% and writes 30% faster than `agent`. Not the reference's exact weights; peaks at 11.7 GiB VRAM. |
+| `agent` | Default. Experts pinned in RAM with the 548 most used cached in VRAM, prompts read in 1,024-token chunks on the GPU, 32k context. |
+| `agent_q8` | Dense weights one byte a value, 1,436 cached experts, 4,096-token chunks, speculative decoding: reads 3.7 times and writes 1.4 times (sampled) to 1.7 times (greedy) as fast as `agent`. Not the reference's exact weights. |
+| `agent_q8_128k` | `agent_q8` with 131,072 tokens of context and 1,210 cached experts. |
+| `agent_q8_256k` | `agent_q8` with 262,144 tokens of context and 1,024 cached experts; 11.7 GiB of VRAM in all. |
 | `agent_2k` | 2,048-token chunks: reads about 30% faster, peaks at 11.8 GiB VRAM. Only if nothing else needs the GPU's last 500 MiB. |
 | `default` | No pinned RAM (experts read through the page cache), one token at a time, 4k context. Reads prompts at 25-35 tokens/s. |
 | `agent_seq` | `agent` without chunked reading; the reference the chunked path is checked against. |
@@ -188,16 +202,22 @@ step 4. The four full-size profiles other than `agent_q8` share the one cache.
 All dense weights (8.5 GiB) live in VRAM. The 14,336 routed experts (48 GiB,
 MXFP4) stay in RAM in the checkpoint's own layout, one copy, used two ways:
 
-- **Writing** (one token): the router picks 10 of 512 experts per layer; a CPU
-  kernel (`kernels/cpu/nemo_moe_cpu.c`, AVX-512 BF16) evaluates them from RAM
-  while the GPU runs the same block's mixer and shared expert.
-- **Reading** (chunks of up to 1,024 tokens): the GPU copies just the expert
-  records the chunk needs from pinned RAM into a VRAM pool on a side lane, while
-  the main lane runs the mixer, then evaluates every (token, expert) pair
-  itself, eight pairs of an expert per decoded weight row.
+- **Writing** (one token, or one token and up to two guesses): the router
+  picks 10 of 512 experts per layer. The most used experts are also kept in a
+  VRAM cache and run on the GPU; a CPU kernel (`kernels/cpu/nemo_moe_cpu.c`,
+  AVX-512 BF16) evaluates the rest from RAM while the GPU runs the same block's
+  mixer and shared expert. Both give the same bits, so the output does not
+  depend on what is cached.
+- **Reading** (chunks of up to 1,024 or 4,096 tokens): the GPU copies the
+  expert records the chunk needs from pinned RAM into VRAM on a side lane while
+  the main lane runs the layer before, then evaluates every (token, expert)
+  pair itself on the tensor cores.
 
 Past 2,048 tokens the sparse-attention layers attend the 2,048 best cached
 tokens as ranked by each layer's indexer, as the reference implementation does.
+The attention and index caches hold the reference's FP8 rows as bytes (code
+bytes plus one exponent byte per 128 values), which is what lets 128k tokens
+fit.
 [`docs/architecture.md`](docs/architecture.md) has the maths;
 `scripts/nemo_manifest.py` is the program.
 
@@ -205,7 +225,9 @@ tokens as ranked by each layer's indexer, as the reference implementation does.
 
 - Text only: the vision encoder is not built.
 - One sequence at a time.
-- 32,768 tokens of context. The limit is VRAM for the attention caches, not the model.
+- 32,768 tokens of context on `agent` and `agent_q8`; 131,072 and 262,144 on
+  `agent_q8_128k` and `agent_q8_256k`, which pay for it with cached experts.
+- Speculative decoding is used for greedy requests only.
 - Outputs are not bit-identical to the reference implementation: the model's
   FP8 activation quantisation turns last-bit differences in a matrix product
   into visible ones, so two correct implementations drift apart by a few
@@ -213,7 +235,10 @@ tokens as ranked by each layer's indexer, as the reference implementation does.
   distribution (KL divergence, top-token agreement).
 - For the same reason a run is repeatable, but the result depends slightly on
   how the prompt was cut into chunks, and so on how much of it was already
-  cached: cuBLASLt rounds some products differently for different row counts.
+  cached: prompt chunks use cuBLASLt and tensor cores, whose sums run in a
+  different order from the one-token kernels. Writing is exact in the other
+  sense: GPU and CPU experts give the same bits, and speculative decoding gives
+  the tokens of plain decoding.
   At temperature 0 a near-tie between two tokens can go either way. The
   runtime's chunk-invariance check (`tests/invariants/test_invariants.py`)
   fails at its default tolerance because of this; the other invariants are

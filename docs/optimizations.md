@@ -107,10 +107,49 @@ chunks expand each matrix to BF16 (exactly) just before cuBLASLt uses it. The
 3.6 GiB this frees holds 768 more cached experts and the working memory of
 4,096-token chunks.
 
-Not done: speculative decoding with the model's multi-token-prediction head,
-and evaluating a chunk's experts on tensor cores. The second needs one
-matrix product per expert with a size known only at run time; no way was found
-to express that in a static `kern-edge` plan.
+## Third round
+
+Measured in [results/2026-12-21-speculation-and-tensor-cores.md](../results/2026-12-21-speculation-and-tensor-cores.md).
+
+| Change | Profiles | Effect |
+| :--- | :--- | :--- |
+| Speculative decoding with the model's MTP layer | `agent_q8*` | Greedy writing 56 to 64-69 tokens/s |
+| Expert second matrices stored by columns | `agent_q8*` | CPU expert time 29 to 13 µs a pair |
+| Promoted experts used in the step that copies them | all `agent*` | More of each token's experts on the GPU |
+| Tensor cores for a prompt chunk's experts | all `agent*` | Expert time on a 100k prompt 24.3 to 11.2 s |
+| Tensor cores for the attention index | all `agent*` | Index time on a 100k prompt 18.0 to 2.2 s |
+| Attention and index caches as bytes | all `agent*` | 128k context in VRAM; 36 more cached experts at 32k |
+
+**Speculation.** The checkpoint ships a small extra layer (MTP) trained to
+predict the token after next. Each decode step now runs the real next token
+plus up to two of the MTP layer's guesses through the model at once; guesses the
+model agrees with are kept, and the recurrent layers roll back to a saved state
+for the rest. Two things make the output exactly that of plain decoding: every
+kernel on this path gives a row the same bits whatever rows go along with it
+(the four wide dense layers that used cuBLASLt moved to the one-byte kernel for
+that reason), and a guess is only sent when the MTP layer is confident (above
+0.5 for the first, 0.7 for the second), since a rejected guess still costs
+time. Greedy requests only.
+
+**Columns.** An expert's hidden vector is about 85% zeros after its
+activation. With the second matrix stored by columns, the CPU and GPU read only
+the columns of nonzero inputs. Same 4-bit codes, other order; the sum order is
+fixed so both processors still agree bit for bit.
+
+**Promote and use.** The expert cache picks up to two missed experts per layer
+and token; their records are now copied on a second GPU lane during the same
+step and used by it, instead of from the next step on.
+
+**Tensor cores in prompt chunks.** The chunk kernels for the experts and for the
+attention index multiply on the tensor cores (BF16 and FP16 inputs, F32 sums).
+The inputs are exact in those formats (FP4 or FP8 values times powers of two),
+so only the order of the sums changes. Prompt chunks were already not bit-exact
+with one-token decoding; one-token decoding still uses the exact kernels.
+
+**Byte caches.** The reference stores attention keys, values and index keys as
+FP8 with a power-of-two scale per 128 values. They were kept here as BF16; they
+are now kept as those bytes, half the size, and read back to the same BF16
+values bit for bit. The MTP layer's cache, which is not FP8, stays BF16.
 
 ## Changes that matter for agents but are not in the table
 
@@ -129,11 +168,12 @@ to express that in a static `kern-edge` plan.
 
 ## Where the time goes now
 
-- Reading: about half of each chunk is still the copy from RAM to VRAM (about
-  31 GiB per 1,024-token chunk over a link that moves 24 GB/s).
-- Writing: 18 ms of each 29 ms step is the CPU fetching expert weights from
-  RAM. Keeping the most-used experts in VRAM would help; there is under 1 GiB
-  of VRAM left to do it with.
+- Reading (`agent_q8`): the copy from RAM to VRAM. A 4,096-token chunk needs
+  nearly every expert of every layer, 48 GB, over a link that moves 27 GB/s;
+  the GPU's own work is shorter and runs beside it.
+- Writing: a speculative round takes about 26.5 ms for 2.1-2.3 tokens. About
+  12 ms of it is the dense matrix products, the rest experts (GPU and CPU in
+  parallel) and the copies that keep the expert cache current.
 
 ## Where to find each change
 
@@ -143,4 +183,8 @@ to express that in a static `kern-edge` plan.
 | 2, 3, 6, 7 | the `prefill` program in `scripts/nemo_manifest.py`; `max_tokens` in `model.toml` |
 | 4, 5 | `kernels/cuda/nemo_core.cu` (`nemo_gdp_recur`, `nemo_dsa_attend`, `nemo_exp_group`, `nemo_exp_w1`, `nemo_exp_w2`) |
 | Prompt cache, tool calls | `scripts/agent_proxy.py`, `scripts/convert_tokenizer.py` |
-| Long context | `nemo_idx_score`, `nemo_idx_select` in `kernels/cuda/nemo_core.cu` |
+| Long context | `nemo_idx_score`, `nemo_idx_score_tc`, `nemo_idx_select` in `kernels/cuda/nemo_core.cu` |
+| Speculation | the `spec` program in `scripts/nemo_manifest.py`; `nemo_spec_*`, `nemo_mtp_input`, `nemo_*_keep` |
+| Columns | `expert_cols` in `model.toml`; `nemo_task_w2_cols` (CPU), `nemo_exp_w2_cols*` (GPU); `scripts/quantise_dense.py` |
+| Tensor cores | `exp_tile`, `nemo_idx_score_tc` in `kernels/cuda/nemo_core.cu` |
+| Byte caches | `KvRow`, `nemo_dsa_append8`, `nemo_dsa_*8`, `nemo_idx_append` |
