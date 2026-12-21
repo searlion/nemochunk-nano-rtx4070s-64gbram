@@ -30,6 +30,81 @@ So the checks compare predictions, not raw numbers:
 - **Distance to an independent reference**: is the fast path any further from
   the reference than the slow path is?
 
+## Four ways to say "close enough"
+
+A numerical check states what counts as close enough in one of four ways. Open
+a box for how each one works and how to read it; the graphs use made-up data.
+
+| Kind of check | Where it appears in this document |
+| :--- | :--- |
+| Ideal-real equality | The case for tiling and tensor cores: the same sums in another order. It is argued from the code and backed by the FP64 checks, not proven with a tool. The bit-for-bit checks (speculation, byte caches, column matrices, GPU against CPU experts) are stronger still. |
+| Worst-case error bound | Test 1 (largest error 1.7e-6); the tensor-core kernels (1.3e-7 and 2.2e-6, against a bound of 5e-6) |
+| SQNR floor | Not used as a gate here; test 3 reports a relative distance instead |
+| KL limit | Tests 2 and 4, the oracle checks in each round, and the runtime chunk-invariance check (limit 0.0001) |
+
+<details>
+<summary><b>Ideal-real equality</b>: exact equivalence, assuming infinite-precision arithmetic</summary>
+
+It treats the original and the optimised computation as formulas over exact
+real numbers and checks that they are the same function, by proof or by running
+both at rising precision and watching the gap between them. It measures whether
+a change only rearranges the maths (tiling, fused steps, a different order of
+sums) rather than changing what is computed. If the gap keeps shrinking as
+precision grows, the two are ideally equal and every remaining difference is
+rounding; if it levels off, the optimisation changed the maths and the level is
+roughly the size of the mistake.
+
+<img src="img/ideal-real-equality.svg" alt="Gap between two computations against arithmetic precision, from FP16 to FP128. The ideally equal pair's gap falls steadily toward zero; the unequal pair's gap levels off at about 1e-4." width="640">
+
+</details>
+
+<details>
+<summary><b>Worst-case error bound</b>: the largest error must stay under a fixed line</summary>
+
+It runs a kernel on many inputs, compares every output with a high-precision
+reference (FP64 here), and keeps the single largest error, usually relative to
+the size of the values. It measures the worst the kernel did on the inputs
+tried, which is what a tolerance such as this package's 5e-6 for the tensor-core
+expert products is set against. A pass means every point sat under the bound:
+one point above fails the test however small the rest, and a worst case far
+above the typical error points to a particular input (zeros, tiny scales, long
+sums) worth a look.
+
+<img src="img/worst-case-bound.svg" alt="Relative error of each checked output on a log scale. All points sit below a dashed bound at 5e-6; the highest, 2.2e-6, is circled as the reported worst case. A dashed red circle above the bound marks where a single point would fail the test." width="640">
+
+</details>
+
+<details>
+<summary><b>SQNR floor</b>: signal-to-quantisation-noise ratio, in decibels, must stay above a floor</summary>
+
+It divides the power of the reference signal by the power of the error
+(optimised minus reference) and states the ratio in decibels,
+10·log10(signal ÷ error); every 6 dB is a factor of two in the size of the
+error. It measures how much of a whole tensor is signal and how much is
+rounding noise, which suits rounded data such as 8-bit weights or FP8 caches,
+where single values are expected to be off. Higher is better: a check passes
+while the SQNR stays above its floor, and a layer that drops well below its
+neighbours is where precision is being lost.
+
+<img src="img/sqnr-floor.svg" alt="SQNR per block of the network, between about 28 and 40 dB, with a dashed floor at 20 dB. One block dips to about 15 dB, below the floor, marking where precision is lost. A bracket shows that 6 dB means the error is twice as large." width="640">
+
+</details>
+
+<details>
+<summary><b>KL limit</b>: Kullback-Leibler divergence between two next-token distributions must stay under a limit</summary>
+
+It compares the two next-token probability distributions by summing
+p·log(p/q) over the vocabulary, so a difference on a likely word counts far
+more than one on a word the model would never pick. It measures how much a
+change shifts what the model would say, and it is 0 only when the
+distributions match. Read it against a limit: 0.001 to 0.01 is small, a lone
+spike usually marks a near-tie between two candidates (as in test 4 below), and
+values rising along a long prompt suggest error building up.
+
+<img src="img/kl-limit.svg" alt="KL divergence at each of 40 token positions on a log scale, mostly between 0.0005 and 0.007, with a dashed limit at 0.1. One spike reaches 0.04, labelled as usually a near-tie between two tokens." width="640">
+
+</details>
+
 ## The tests and their results
 
 "Optimised" is the `agent` profile (prompt read in chunks, experts on the GPU).

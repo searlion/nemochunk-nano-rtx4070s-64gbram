@@ -1,0 +1,18 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 640 320' width='640' height='320' role='img' aria-label='Ideal-real equality: the gap between two computations as arithmetic precision rises'>
+<title>Ideal-real equality: the gap between two computations as arithmetic precision rises</title>
+<rect width='640' height='320' rx='8' fill='#ffffff'/>
+<g font-family='system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif' font-size='12' fill='#666666'>
+<line x1='78' x2='600' y1='34.0' y2='34.0' stroke='#e6e6e6'/><text x='70' y='38.0' text-anchor='end'>1</text>
+<line x1='78' x2='600' y1='82.0' y2='82.0' stroke='#e6e6e6'/><text x='70' y='86.0' text-anchor='end'>1e-8</text>
+<line x1='78' x2='600' y1='130.0' y2='130.0' stroke='#e6e6e6'/><text x='70' y='134.0' text-anchor='end'>1e-16</text>
+<line x1='78' x2='600' y1='178.0' y2='178.0' stroke='#e6e6e6'/><text x='70' y='182.0' text-anchor='end'>1e-24</text>
+<line x1='78' x2='600' y1='226.0' y2='226.0' stroke='#e6e6e6'/><text x='70' y='230.0' text-anchor='end'>1e-32</text>
+<text x='108.0' y='268' text-anchor='middle'>FP16 (11 bits)</text>
+<text x='202.4' y='268' text-anchor='middle'>FP32 (24)</text>
+<text x='298.3' y='268' text-anchor='middle'>FP64 (53)</text>
+<text x='390.0' y='268' text-anchor='middle'>FP128 (113)</text>
+<line x1='78' x2='600' y1='250' y2='250' stroke='#b3b3b3'/><polyline points='108.0,53.9 202.4,58.0 298.3,58.0 390.0,58.0' fill='none' stroke='#f47230' stroke-width='2' stroke-linejoin='round'/><circle cx='108.0' cy='53.9' r='4.5' fill='#f47230' stroke='#fff' stroke-width='2'/><circle cx='202.4' cy='58.0' r='4.5' fill='#f47230' stroke='#fff' stroke-width='2'/><circle cx='298.3' cy='58.0' r='4.5' fill='#f47230' stroke='#fff' stroke-width='2'/><circle cx='390.0' cy='58.0' r='4.5' fill='#f47230' stroke='#fff' stroke-width='2'/><polyline points='108.0,53.9 202.4,77.3 298.3,129.7 390.0,238.1' fill='none' stroke='#257de0' stroke-width='2' stroke-linejoin='round'/><circle cx='108.0' cy='53.9' r='4.5' fill='#257de0' stroke='#fff' stroke-width='2'/><circle cx='202.4' cy='77.3' r='4.5' fill='#257de0' stroke='#fff' stroke-width='2'/><circle cx='298.3' cy='129.7' r='4.5' fill='#257de0' stroke='#fff' stroke-width='2'/><circle cx='390.0' cy='238.1' r='4.5' fill='#257de0' stroke='#fff' stroke-width='2'/><text x='400.0' y='56.0' text-anchor='start' fill='#191919' font-weight="600">Not equal: the gap</text><text x='400.0' y='71.0' text-anchor='start' fill='#191919'>levels off at the</text><text x='400.0' y='86.0' text-anchor='start' fill='#191919'>size of the mistake</text><text x='402.0' y='212.1' text-anchor='start' fill='#191919' font-weight="600">Ideally equal: the</text><text x='402.0' y='227.1' text-anchor='start' fill='#191919'>gap shrinks with</text><text x='402.0' y='242.1' text-anchor='start' fill='#191919'>precision, toward 0</text>
+<text x='339.0' y='290' text-anchor='middle'>Precision of the arithmetic used to run both computations</text>
+<text transform='translate(18,142.0) rotate(-90)' text-anchor='middle'>Gap between them</text>
+<text x='630' y='312' text-anchor='end' font-size='11'>Illustrative data, not measurements</text>
+</g></svg>
